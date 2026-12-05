@@ -621,11 +621,10 @@ HOOKFUNC(int, close, int fd) {
 	PDEBUG("got mutex\n");
 	relay_chain = get_relay_chain(relay_chains, fd);
 	if(NULL != relay_chain){
-		PDEBUG("fd %d corresponds to chain %x, closing it\n", fd, relay_chain);
-		free_relay_chain_contents(relay_chain);
-		del_relay_chain(&relay_chains, relay_chain);
-		PDEBUG("chain %x corresponding to fd %d closed\n", relay_chain, fd);
-		DUMP_RELAY_CHAINS_LIST(relay_chains);
+		/* Do not free the relay chain here: Wine dup()s the UDP fd and may
+		 * close one duplicate while the socket is still in use. The chain is
+		 * reclaimed when the process exits. */
+		PDEBUG("fd %d is a dup of chain %x; keeping the relay chain alive\n", fd, relay_chain);
 	}
 
 	/***** END UDP STUFF *******/

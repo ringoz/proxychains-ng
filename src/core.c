@@ -1390,6 +1390,7 @@ udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, cha
 
 	new_chain->head = NULL;
 	new_chain->sockfd = -1;
+	new_chain->cookie = 0;
 	new_chain->connected_peer_addr = NULL;
 	new_chain->connected_peer_addr_len = -1;
 
@@ -1482,8 +1483,11 @@ void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, sock
 }
 
 
+static uint64_t udp_socket_cookie(int fd);
+
 void add_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* new_chain){
 
+	new_chain->cookie = udp_socket_cookie(new_chain->sockfd);
 	new_chain->next = NULL;
 
 	if(chains_list->tail == NULL){ // The current list is empty, set head and tail to the new chain
@@ -1520,12 +1524,24 @@ void del_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* chain){
 	}
 }
 
+#ifndef SO_COOKIE
+#define SO_COOKIE 57
+#endif
+
+static uint64_t udp_socket_cookie(int fd) {
+	uint64_t cookie = 0;
+	socklen_t len = sizeof(cookie);
+	if (getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &len) < 0)
+		return 0;
+	return cookie;
+}
+
 udp_relay_chain* get_relay_chain(udp_relay_chain_list chains_list, int sockfd){
 	udp_relay_chain* tmp = chains_list.head;
+	uint64_t cookie = udp_socket_cookie(sockfd);
 	while(tmp != NULL){
-		if(tmp->sockfd == sockfd){
+		if(cookie != 0 ? tmp->cookie == cookie : tmp->sockfd == sockfd)
 			break;
-		}
 		tmp = tmp->next;
 	}
 	return tmp;

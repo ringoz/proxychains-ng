@@ -132,6 +132,7 @@ typedef struct s_udp_relay_node {
 /* A structure to hold the chain of udp relay servers assiociated with a client socket */
 typedef struct s_udp_relay_chain {
 	int sockfd; // the client socket for which the chain of relays has been set up
+	uint64_t cookie; // SO_COOKIE of the client socket; shared by dup()ed fds
 	udp_relay_node * head; // head of the linked list of udp_relay_node
 	struct sockaddr* connected_peer_addr; // used to store the address of the peer which the sockfd is connected to (in case connect() is used on the socket)
 	socklen_t connected_peer_addr_len;
