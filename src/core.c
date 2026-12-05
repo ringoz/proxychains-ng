@@ -600,6 +600,8 @@ static int write_udp_header(socks5_addr dst_addr, unsigned short dst_port , char
 }
 
 
+void cast_socks5addr_v4inv6_to_v4(socks5_addr* addr);
+
 int read_udp_header(char * buf, size_t buflen, socks5_addr* src_addr, unsigned short* src_port, char* frag) {
 
 	PFUNC();
@@ -934,7 +936,8 @@ int socksify_udp_packet(void* udp_data, size_t udp_data_len, udp_relay_chain cha
 
 
 	// Append UDP data in the remaining space of the buffer
-	size_t min = (udp_data_len>(buffer_len-tmp_buffer_len))?(buffer_len-tmp_buffer_len):udp_data_len;
+	size_t avail = (*buffer_len) - tmp_buffer_len;
+	size_t min = udp_data_len > avail ? avail : udp_data_len;
 	memcpy(buffer + tmp_buffer_len, udp_data, min);
 
 	*buffer_len = tmp_buffer_len + min;
@@ -1319,7 +1322,7 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 	}
 
 	// Performing UDP_ASSOCIATE handshake in order to fill the new node BND_ADDR and BND_PORT
-	if(SUCCESS != udp_associate(new_node->tcp_sockfd, NULL, NULL, &(new_node->bnd_addr), &(new_node->bnd_port), new_node->pd.user, new_node->pd.pass)){
+	if(SUCCESS != udp_associate(new_node->tcp_sockfd, NULL, 0, &(new_node->bnd_addr), &(new_node->bnd_port), new_node->pd.user, new_node->pd.pass)){
 		PDEBUG("udp_associate failed\n");
 		goto err;
 	}
@@ -1451,7 +1454,7 @@ void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, sock
 		struct sockaddr_in6* new_addr6 = NULL;
 		if(NULL == (new_addr6 = (struct sockaddr_in6*)malloc(sizeof(struct sockaddr_in6)))){
 			PDEBUG("error malloc\n");
-			return -1;
+			return;
 		}
 
 		new_addr6->sin6_family = old_addr6->sin6_family;
@@ -1466,7 +1469,7 @@ void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, sock
 		struct sockaddr_in* new_addr = NULL;
 		if(NULL == (new_addr = (struct sockaddr_in*)malloc(sizeof(struct sockaddr_in)))){
 			PDEBUG("error malloc\n"); 
-			return -1;
+			return;
 		}
 
 		new_addr->sin_family = old_addr->sin_family;

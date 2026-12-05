@@ -1093,6 +1093,16 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	       const struct sockaddr *dest_addr, socklen_t addrlen) {
 	INIT();
 	PFUNC();
+	struct sockaddr_storage _peer_addr;
+	if (dest_addr == NULL) {
+		socklen_t _peer_len = sizeof(_peer_addr);
+		if (getpeername(sockfd, (struct sockaddr *)&_peer_addr, &_peer_len) == 0) {
+			dest_addr = (const struct sockaddr *)&_peer_addr;
+			addrlen = _peer_len;
+		}
+	}
+	if (dest_addr == NULL)
+		return true_sendto(sockfd, buf, len, flags, NULL, 0);
 	if (flags & MSG_FASTOPEN) {
 		if (!connect(sockfd, dest_addr, addrlen) && errno != EINPROGRESS) {
 			return -1;
@@ -1251,6 +1261,17 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	}
 	MUTEX_UNLOCK(&relay_chains_mutex);
 
+	/* Wine connects UDP sockets in wineserver, so the kernel socket may still
+	 * be connected to the real peer. Redirect it to the relay and remember the
+	 * real peer so recv*() and getpeername() keep seeing the real address. */
+	struct sockaddr_storage _kpeer;
+	socklen_t _kpeer_len = sizeof(_kpeer);
+	if (true_getpeername(sockfd, (struct sockaddr *)&_kpeer, &_kpeer_len) == 0 &&
+	    !is_from_chain_head(*relay_chain, (struct sockaddr *)&_kpeer)) {
+		set_connected_peer_addr(relay_chain, (struct sockaddr *)&_kpeer, _kpeer_len);
+		true_connect(sockfd, (struct sockaddr *)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
+	}
+
 	ssize_t sent = 0;
 	sent = true_sendto(sockfd, send_buffer, send_buffer_len, flags, (struct sockaddr*)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
 
@@ -1259,8 +1280,12 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 		return sent;
 	}
 
-	PDEBUG("Successful sendto() hook\n\n");			
-	return sent;
+	PDEBUG("Successful sendto() hook\n\n");
+	if ((size_t)sent != send_buffer_len) {
+		errno = EIO;
+		return -1;
+	}
+	return (ssize_t)len;
 }
 
 HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
@@ -1442,7 +1467,18 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 
 	tmp_msg.msg_name = (struct sockaddr*)(v6?(void*)&addr6:(void*)&addr);
 	tmp_msg.msg_namelen = v6?sizeof(addr6):sizeof(addr) ;
-	
+
+	/* Wine connects UDP sockets in wineserver, so the kernel socket may still
+	 * be connected to the real peer. Redirect it to the relay and remember the
+	 * real peer so recv*() and getpeername() keep seeing the real address. */
+	struct sockaddr_storage _kpeer;
+	socklen_t _kpeer_len = sizeof(_kpeer);
+	if (true_getpeername(sockfd, (struct sockaddr *)&_kpeer, &_kpeer_len) == 0 &&
+	    !is_from_chain_head(*relay_chain, (struct sockaddr *)&_kpeer)) {
+		set_connected_peer_addr(relay_chain, (struct sockaddr *)&_kpeer, _kpeer_len);
+		true_connect(sockfd, (struct sockaddr *)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
+	}
+
 	MUTEX_UNLOCK(&relay_chains_mutex);
 	
 	//send it
@@ -1469,7 +1505,9 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	PDEBUG("Successfully sent UDP packet with true_sendmsg()\n");
 
 	PDEBUG("Successful sendmsg() hook\n\n");
-	return sent;
+	if (sent < 0)
+		return sent;
+	return (ssize_t)udp_data_len;
 }
 
 HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flags){
@@ -2103,18 +2141,18 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 
 		if(src_ip.is_v6 && is_v4inv6((struct in6_addr*)src_ip.addr.v6)){
 			PDEBUG("src_ip is v4 in v6 ip\n");
-			if(addrlen < sizeof(struct sockaddr_in)){
+			if(*addrlen < sizeof(struct sockaddr_in)){
 				PDEBUG("addrlen too short for ipv4\n");
 			}
 			src_addr_v4 = (struct sockaddr_in*)src_addr;
 			src_addr_v4->sin_family = AF_INET;
 			src_addr_v4->sin_port = src_port;
 			memcpy(&(src_addr_v4->sin_addr.s_addr), src_ip.addr.v6+12, 4);
-			*addrlen = sizeof(src_addr_v4);
+			*addrlen = sizeof(struct sockaddr_in);
 		}
 		else if(src_ip.is_v6){
 			PDEBUG("src_ip is true v6\n");
-			if(addrlen < sizeof(struct sockaddr_in6)){
+			if(*addrlen < sizeof(struct sockaddr_in6)){
 				PDEBUG("addrlen too short for ipv6\n");
 				return -1;
 			}
@@ -2122,16 +2160,16 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 			src_addr_v6->sin6_family = AF_INET6;
 			src_addr_v6->sin6_port = src_port;
 			memcpy(src_addr_v6->sin6_addr.s6_addr, src_ip.addr.v6, 16);
-			*addrlen = sizeof(src_addr_v6);
+			*addrlen = sizeof(struct sockaddr_in6);
 		}else {
-			if(addrlen < sizeof(struct sockaddr_in)){
+			if(*addrlen < sizeof(struct sockaddr_in)){
 				PDEBUG("addrlen too short for  ipv4\n");
 			}
 			src_addr_v4 = (struct sockaddr_in*)src_addr;
 			src_addr_v4->sin_family = AF_INET;
 			src_addr_v4->sin_port = src_port;
 			src_addr_v4->sin_addr.s_addr = (in_addr_t) src_ip.addr.v4.as_int;
-			*addrlen = sizeof(src_addr_v4);
+			*addrlen = sizeof(struct sockaddr_in);
 		}
 	}
 

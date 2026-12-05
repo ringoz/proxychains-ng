@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core.h"
 #include "rdns.h"
 #include "allocator_thread.h"
 #include "remotedns.h"
