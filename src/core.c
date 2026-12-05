@@ -743,6 +743,23 @@ int is_from_chain_head(udp_relay_chain chain, struct sockaddr* src_addr){
 	return 0;
 }
 
+udp_relay_chain* find_relay_chain_by_source(udp_relay_chain_list* chains, struct sockaddr* src_addr){
+	if(!src_addr) return NULL;
+	static int logged = 0;
+	udp_relay_chain* c = chains->head;
+	while(c){
+		if(c->head && is_from_chain_head(*c, src_addr)){
+			if(!logged){
+				logged = 1;
+				proxychains_write_log(LOG_PREFIX "UDP: matched relay chain by source address (fd lookup missed)\n");
+			}
+			return c;
+		}
+		c = c->next;
+	}
+	return NULL;
+}
+
 
 
 int decapsulate_check_udp_packet(void* in_buffer, size_t in_buffer_len, udp_relay_chain chain, socks5_addr* src_addr, unsigned short* src_port, void** udp_data){

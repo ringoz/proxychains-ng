@@ -1867,13 +1867,7 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 	MUTEX_LOCK(&relay_chains_mutex);
 	PDEBUG("got mutex\n");
 	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	if(relay_chain == NULL){
-		// No chain is opened for this socket
-		PDEBUG("sockfd %d does not corresponds to any opened relay chain, returning to true_recvmsg\n", sockfd);
-		MUTEX_UNLOCK(&relay_chains_mutex);
-		return true_recvmsg(sockfd,msg, flags);
-	}	
-	PDEBUG("sockfd %d is associated with udp_relay_chain %x\n", sockfd, relay_chain);
+	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
 
 
 	char buffer[RECV_BUFFER_SIZE]; //buffer to receive and decapsulate a UDP relay packet
@@ -1920,8 +1914,14 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 	PDEBUG("successful recvmsg(), %d bytes received\n", bytes_received);
 	//Check that the packet was received from the first relay of the chain
 	DUMP_BUFFER(tmp_msg.msg_name, tmp_msg.msg_namelen);
-	DUMP_BUFFER(relay_chain->head->bnd_addr.addr.v4.octet, 4);
-	if(!is_from_chain_head(*relay_chain, (struct sockaddr *)(tmp_msg.msg_name))){
+	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr *)(tmp_msg.msg_name))){
+		udp_relay_chain* by_src = find_relay_chain_by_source(&relay_chains, (struct sockaddr *)(tmp_msg.msg_name));
+		if(by_src){
+			relay_chain = by_src;
+			PDEBUG("found relay chain by source address\n");
+		}
+	}
+	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr *)(tmp_msg.msg_name))){
 		PDEBUG("UDP packet not received from the proxy chain's head, transfering it as is\n");
 		// Write the data we received in tmp_msg to msg
 		int written = write_buf_to_iov(buffer, bytes_received, msg->msg_iov, msg->msg_iovlen);
@@ -2059,13 +2059,7 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 	MUTEX_LOCK(&relay_chains_mutex);
 	PDEBUG("got mutex\n");
 	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	if(relay_chain == NULL){
-		// No chain is opened for this socket
-		PDEBUG("sockfd %d does not corresponds to any opened relay chain, returning to true_recvfrom\n", sockfd);
-		MUTEX_UNLOCK(&relay_chains_mutex);
-		return true_recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
-	}	
-	PDEBUG("sockfd %d is associated with udp_relay_chain %x\n", sockfd, relay_chain);
+	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
 	
 
 	
@@ -2095,7 +2089,14 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 	//Check that the packet was received from the first relay of the chain
 	// i.e. does from == chain.head.bnd_addr ?
 
-	if(!is_from_chain_head(*relay_chain, (struct sockaddr*)&from)){
+	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr*)&from)){
+		udp_relay_chain* by_src = find_relay_chain_by_source(&relay_chains, (struct sockaddr*)&from);
+		if(by_src){
+			relay_chain = by_src;
+			PDEBUG("found relay chain by source address\n");
+		}
+	}
+	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr*)&from)){
 		//TODO: Decide whether we should transfer such packets not coming from the proxy chain
 		PDEBUG("UDP packet not received from the proxy chain's head, transfering it as is\n");
 		int min = (bytes_received <= len)?bytes_received:len;
