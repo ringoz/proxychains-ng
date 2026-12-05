@@ -99,6 +99,22 @@ size_t num_dnats = 0;
 unsigned int remote_dns_subnet = 224;
 
 udp_relay_chain_list relay_chains = {NULL, NULL};
+static int udp_port_filter_enabled = 0;
+static unsigned int udp_port_min = 0, udp_port_max = 0;
+
+static int udp_port_is_proxied(unsigned short port) {
+	if (!udp_port_filter_enabled) return 1;
+	return port >= udp_port_min && port <= udp_port_max;
+}
+
+static void log_udp_target(int fd, ip_type ip, unsigned short port) {
+	static int n = 0;
+	char buf[INET6_ADDRSTRLEN];
+	if (n++ >= 40) return;
+	if (!inet_ntop(ip.is_v6 ? AF_INET6 : AF_INET, ip.is_v6 ? (void*)ip.addr.v6 : (void*)ip.addr.v4.octet, buf, sizeof(buf))) return;
+	proxychains_write_log(LOG_PREFIX "UDP target fd=%d %s:%d\n", fd, buf, ntohs(port));
+}
+
 pthread_mutex_t relay_chains_mutex;
 
 pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -508,7 +524,16 @@ inv_host:
 					proxychains_max_chain = (len ? len : 1);
 				} else if(!strcmp(buff, "quiet_mode")) {
 					proxychains_quiet_mode = 1;
-				} else if(!strcmp(buff, "proxy_dns_old")) {
+				} else if(STR_STARTSWITH(buff, "udp_proxy_ports")) {
+				unsigned int lo = 0, hi = 0;
+				char *args = buff + sizeof("udp_proxy_ports") - 1;
+				while(isspace(*args)) args++;
+				if(sscanf(args, "%u-%u", &lo, &hi) == 2 && lo <= hi && hi <= 65535) {
+					udp_port_filter_enabled = 1;
+					udp_port_min = lo;
+					udp_port_max = hi;
+				}
+			} else if(!strcmp(buff, "proxy_dns_old")) {
 					proxychains_resolver = DNSLF_FORKEXEC;
 				} else if(!strcmp(buff, "proxy_dns")) {
 					proxychains_resolver = DNSLF_RDNS_THREAD;
@@ -838,6 +863,9 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
 	/* BEGIN UDP STUFF*/
 	if(((fam  == AF_INET || fam == AF_INET6) && socktype == SOCK_DGRAM)){
 		PDEBUG("connect() on an UDP socket\n");
+		unsigned short _uport = fam == AF_INET ? ntohs(((struct sockaddr_in*)addr)->sin_port) : ntohs(((struct sockaddr_in6*)addr)->sin6_port);
+		if(!udp_port_is_proxied(_uport))
+			return true_connect(sock, addr, len);
 
 		// Check if a relay chain is already opened for the socket fd, otherwise open it
 		PDEBUG("waiting for mutex\n");
@@ -1153,6 +1181,8 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	PDEBUG("target: %s\n", inet_ntop(v6 ? AF_INET6 : AF_INET, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, str, sizeof(str)));
 	PDEBUG("port: %d\n", port);
 	PDEBUG("client socket: %d\n", sockfd);
+	if(!udp_port_is_proxied(port))
+		return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
 	PDEBUG("trying to send %lu bytes : ", len);
 	DUMP_BUFFER(buf, len);
 
@@ -1213,6 +1243,8 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 		relay_chain->sockfd = sockfd;
 		add_relay_chain(&relay_chains, relay_chain);
 		DUMP_RELAY_CHAINS_LIST(relay_chains);
+		memcpy(dest_ip.addr.v6, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, v6?16:4);
+		log_udp_target(sockfd, dest_ip, htons(port));
 	}
 	
 
@@ -1353,6 +1385,8 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	PDEBUG("target: %s\n", inet_ntop(v6 ? AF_INET6 : AF_INET, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, str, sizeof(str)));
 	PDEBUG("port: %d\n", port);
 	PDEBUG("client socket: %d\n", sockfd);
+	if(!udp_port_is_proxied(port))
+		return true_sendmsg(sockfd, msg, flags);
 
 	// check if connect called from proxydns
         remote_dns_connect = !v6 && (ntohl(p_addr_in->s_addr) >> 24 == remote_dns_subnet);
@@ -1411,6 +1445,8 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 		relay_chain->sockfd = sockfd;
 		add_relay_chain(&relay_chains, relay_chain);
 		DUMP_RELAY_CHAINS_LIST(relay_chains);
+		memcpy(dest_ip.addr.v6, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, v6?16:4);
+		log_udp_target(sockfd, dest_ip, htons(port));
 	}
 	
 
@@ -1863,11 +1899,6 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 
 	PDEBUG("sockfd %d's address family is AF_INET or AF_INET6\n", sockfd);
 
-	PDEBUG("waiting for mutex\n");
-	MUTEX_LOCK(&relay_chains_mutex);
-	PDEBUG("got mutex\n");
-	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
 
 
 	char buffer[RECV_BUFFER_SIZE]; //buffer to receive and decapsulate a UDP relay packet
@@ -1898,7 +1929,6 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 	bytes_received = true_recvmsg(sockfd, &tmp_msg, flags);
 	if(-1 == bytes_received){
 		PDEBUG("true_recvmsg returned -1, errno: %d, %s\n", errno,strerror(errno));
-		MUTEX_UNLOCK(&relay_chains_mutex);
 		return -1;
 	}
 	if(RECV_BUFFER_SIZE == bytes_received){
@@ -1914,6 +1944,9 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 	PDEBUG("successful recvmsg(), %d bytes received\n", bytes_received);
 	//Check that the packet was received from the first relay of the chain
 	DUMP_BUFFER(tmp_msg.msg_name, tmp_msg.msg_namelen);
+	MUTEX_LOCK(&relay_chains_mutex);
+	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
+	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
 	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr *)(tmp_msg.msg_name))){
 		udp_relay_chain* by_src = find_relay_chain_by_source(&relay_chains, (struct sockaddr *)(tmp_msg.msg_name));
 		if(by_src){
@@ -2055,11 +2088,6 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 
 	PDEBUG("sockfd %d's address family is AF_INET or AF_INET6\n", sockfd);
 
-	PDEBUG("waiting for mutex\n");
-	MUTEX_LOCK(&relay_chains_mutex);
-	PDEBUG("got mutex\n");
-	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
 	
 
 	
@@ -2076,7 +2104,6 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 	bytes_received = true_recvfrom(sockfd, buffer, sizeof(buffer), flags, (struct sockaddr*)&from, &from_len);
 	if(-1 == bytes_received){
 		PDEBUG("true_recvfrom returned -1\n");
-		MUTEX_UNLOCK(&relay_chains_mutex);
 		return -1;
 	}
 	if(RECV_BUFFER_SIZE == bytes_received){
@@ -2088,7 +2115,9 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 	
 	//Check that the packet was received from the first relay of the chain
 	// i.e. does from == chain.head.bnd_addr ?
-
+	MUTEX_LOCK(&relay_chains_mutex);
+	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
+	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
 	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr*)&from)){
 		udp_relay_chain* by_src = find_relay_chain_by_source(&relay_chains, (struct sockaddr*)&from);
 		if(by_src){
