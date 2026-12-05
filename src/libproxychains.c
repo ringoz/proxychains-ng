@@ -1514,6 +1514,7 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 	PFUNC();
 	int nmsg = -1; // The sendmmsg return code (-1 if error, otherwise number of messages sent)
 	int allocated_len = 0; // A counter for dynamic memory allocations, used in freeAndExit section
+	struct mmsghdr* tmp_msgvec = NULL;
 
 	// As the call contains multiple message, we only filter on the first one address type :)
 
@@ -1530,7 +1531,8 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 	} else {
 		if(msgvec[0].msg_hdr.msg_namelen > first_addrlen){
 			PDEBUG("msgvec[0].msg_hdr.msg_namelen too long\n");
-			return -1;
+			nmsg = -1;
+			goto freeAndExit;
 		}
 		first_addrlen = msgvec[0].msg_hdr.msg_namelen;
 		memcpy(&first_dest_addr, msgvec[0].msg_hdr.msg_name, first_addrlen);
@@ -1571,7 +1573,6 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 	
 
 	// Prepare our mmsg
-	struct mmsghdr* tmp_msgvec = NULL;
 	if(NULL == (tmp_msgvec = (struct mmsghdr*)calloc(vlen, sizeof(struct mmsghdr)))){
 		PDEBUG("error allocating memory for tmp_mmsghdr\n");
 		MUTEX_UNLOCK(&relay_chains_mutex);
@@ -1619,7 +1620,8 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 			if(msgvec[msg_index].msg_hdr.msg_namelen > addrlen){
 				PDEBUG("msgvec[%d].msg_hdr.msg_namelen too long\n", msg_index);
 				MUTEX_UNLOCK(&relay_chains_mutex);
-				return -1;
+				nmsg = -1;
+				goto freeAndExit;
 			}
 			addrlen = msgvec[msg_index].msg_hdr.msg_namelen;
 			memcpy(&dest_addr, msgvec[msg_index].msg_hdr.msg_name, addrlen);
@@ -1797,7 +1799,8 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 	if(flags & MSG_MORE){
 		PDEBUG("error, MSG_MORE not yet supported\n");
 		errno = EOPNOTSUPP;
-		return -1;
+		nmsg = -1;
+		goto freeAndExit;
 	}
 
 	nmsg = true_sendmmsg(sockfd, tmp_msgvec, vlen, flags);

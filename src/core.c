@@ -23,6 +23,7 @@
 #include <netdb.h>
 
 #include <sys/utsname.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/types.h>
@@ -1391,6 +1392,7 @@ udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, cha
 	new_chain->head = NULL;
 	new_chain->sockfd = -1;
 	new_chain->cookie = 0;
+	new_chain->inode = 0;
 	new_chain->connected_peer_addr = NULL;
 	new_chain->connected_peer_addr_len = -1;
 
@@ -1485,9 +1487,71 @@ void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, sock
 
 static uint64_t udp_socket_cookie(int fd);
 
+/* Return 1 if any UDP socket in this network namespace still has the given
+ * inode, 0 if it is gone, and 1 if /proc/net/udp* could not be parsed (be
+ * conservative: never free a chain we cannot prove dead). */
+static int udp_inode_alive(uint64_t inode) {
+	const char *files[] = { "/proc/net/udp", "/proc/net/udp6" };
+	int parsed = 0;
+	for (size_t f = 0; f < sizeof(files)/sizeof(files[0]); f++) {
+		FILE *fp = fopen(files[f], "r");
+		if (!fp) continue;
+		char line[512];
+		while (fgets(line, sizeof(line), fp)) {
+			char *tok, *save = NULL;
+			int idx = 0;
+			uint64_t val = 0;
+			int have_val = 0;
+			tok = strtok_r(line, " \t\r\n", &save);
+			while (tok) {
+				if (idx == 9) {
+					val = strtoull(tok, NULL, 10);
+					have_val = 1;
+					break;
+				}
+				idx++;
+				tok = strtok_r(NULL, " \t\r\n", &save);
+			}
+			if (have_val) {
+				parsed = 1;
+				if (val == inode) {
+					fclose(fp);
+					return 1;
+				}
+			}
+		}
+		fclose(fp);
+	}
+	return parsed ? 0 : 1;
+}
+
+int free_relay_chain_contents(udp_relay_chain* chain);
+void del_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* chain);
+
+static void reap_dead_relay_chains(udp_relay_chain_list* chains_list) {
+	udp_relay_chain *c = chains_list->head;
+	while (c) {
+		udp_relay_chain *next = c->next;
+		if (c->inode != 0 && !udp_inode_alive(c->inode)) {
+			PDEBUG("reaping UDP relay chain for dead socket inode %llu\n", (unsigned long long)c->inode);
+			free_relay_chain_contents(c);
+			del_relay_chain(chains_list, c);
+		}
+		c = next;
+	}
+}
+
 void add_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* new_chain){
 
 	new_chain->cookie = udp_socket_cookie(new_chain->sockfd);
+	new_chain->inode = 0;
+	struct stat st;
+	if (fstat(new_chain->sockfd, &st) == 0)
+		new_chain->inode = st.st_ino;
+
+	/* Opportunistically reclaim chains whose sockets are gone. */
+	reap_dead_relay_chains(chains_list);
+
 	new_chain->next = NULL;
 
 	if(chains_list->tail == NULL){ // The current list is empty, set head and tail to the new chain
