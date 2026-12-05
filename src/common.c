@@ -123,10 +123,10 @@ char *get_config_path(char* default_path, char* pbuf, size_t bufsize) {
 	if(check_path(path))
 		goto have;
 
-	perror("couldnt find configuration file");
-	exit(1);
-
+	/* No config file found. The callers fall back to proxy settings from the
+	 * environment (SOCKS_PROXY/ALL_PROXY/HTTPS_PROXY/HTTP_PROXY). */
 	return NULL;
+
 	have:
 	return path;
 }

@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <limits.h>
 #include <ctype.h>
 #include <errno.h>
@@ -101,6 +102,28 @@ unsigned int remote_dns_subnet = 224;
 udp_relay_chain_list relay_chains = {NULL, NULL};
 static int udp_port_filter_enabled = 0;
 static unsigned int udp_port_min = 0, udp_port_max = 0;
+/* By default drop environment proxy settings: they make applications bypass
+ * the proxychains chain. `proxy_env on` in the config keeps the old behaviour. */
+static int proxychains_unset_proxy_env = 1;
+
+static const char *proxy_env_vars[] = {
+	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY", "FTP_PROXY",
+	"http_proxy", "https_proxy", "all_proxy", "socks_proxy", "ftp_proxy",
+	"NODE_USE_ENV_PROXY",
+	NULL
+};
+
+/* Remove environment proxy settings. Returns non-zero if any were present. */
+static int clear_proxy_env(void) {
+	int found = 0;
+	for(int i = 0; proxy_env_vars[i]; i++) {
+		if(getenv(proxy_env_vars[i])) {
+			found = 1;
+			unsetenv(proxy_env_vars[i]);
+		}
+	}
+	return found;
+}
 
 static int udp_port_is_proxied(unsigned short port) {
 	if (!udp_port_filter_enabled) return 1;
@@ -113,6 +136,46 @@ static void log_udp_target(int fd, ip_type ip, unsigned short port) {
 	if (n++ >= 40) return;
 	if (!inet_ntop(ip.is_v6 ? AF_INET6 : AF_INET, ip.is_v6 ? (void*)ip.addr.v6 : (void*)ip.addr.v4.octet, buf, sizeof(buf))) return;
 	proxychains_write_log(LOG_PREFIX "UDP target fd=%d %s:%d\n", fd, buf, ntohs(port));
+}
+
+static void log_udp_recv(ip_type ip, unsigned short port, size_t len) {
+	static int n = 0;
+	char buf[INET6_ADDRSTRLEN];
+	if (n++ >= 40) return;
+	if (!inet_ntop(ip.is_v6 ? AF_INET6 : AF_INET, ip.is_v6 ? (void*)ip.addr.v6 : (void*)ip.addr.v4.octet, buf, sizeof(buf))) return;
+	proxychains_write_log(LOG_PREFIX "UDP recv %s:%d len=%zu\n", buf, ntohs(port), len);
+}
+
+static int is_from_proxy_ip(const struct sockaddr* sa) {
+	if(!sa || proxychains_proxy_count < 1) return 0;
+	proxy_data* pd = &proxychains_pd[0];
+	if(sa->sa_family == AF_INET && !pd->ip.is_v6)
+		return memcmp(&((const struct sockaddr_in*)sa)->sin_addr, pd->ip.addr.v4.octet, 4) == 0;
+	if(sa->sa_family == AF_INET6){
+		const struct in6_addr* a = &((const struct sockaddr_in6*)sa)->sin6_addr;
+		if(pd->ip.is_v6)
+			return memcmp(a, pd->ip.addr.v6, 16) == 0;
+		/* IPv4-mapped IPv6 source: ::ffff:a.b.c.d */
+		if(IN6_IS_ADDR_V4MAPPED(a))
+			return memcmp(a->s6_addr + 12, pd->ip.addr.v4.octet, 4) == 0;
+	}
+	return 0;
+}
+
+static void log_udp_raw(const char* fn, int fd, const struct sockaddr* sa, size_t len, const unsigned char* buf) {
+	static int n = 0;
+	char ip[INET6_ADDRSTRLEN] = "?";
+	unsigned short port = 0;
+	if(n++ >= 40) return;
+	if(sa && sa->sa_family == AF_INET){
+		inet_ntop(AF_INET, &((const struct sockaddr_in*)sa)->sin_addr, ip, sizeof(ip));
+		port = ntohs(((const struct sockaddr_in*)sa)->sin_port);
+	} else if(sa && sa->sa_family == AF_INET6){
+		inet_ntop(AF_INET6, &((const struct sockaddr_in6*)sa)->sin6_addr, ip, sizeof(ip));
+		port = ntohs(((const struct sockaddr_in6*)sa)->sin6_port);
+	}
+	proxychains_write_log(LOG_PREFIX "UDP %s raw fd=%d src=%s:%d len=%zu hdr=%02x%02x%02x%02x\n",
+		fn, fd, ip, port, len, len>0?buf[0]:0, len>1?buf[1]:0, len>2?buf[2]:0, len>3?buf[3]:0);
 }
 
 pthread_mutex_t relay_chains_mutex;
@@ -186,6 +249,9 @@ static void do_init(void) {
 	/* read the config file */
 	get_chain_data(proxychains_pd, &proxychains_proxy_count, &proxychains_ct);
 	DUMP_PROXY_CHAIN(proxychains_pd, proxychains_proxy_count);
+
+	if(proxychains_unset_proxy_env && clear_proxy_env())
+		proxychains_write_log(LOG_PREFIX "proxy environment variables cleared\n");
 
 	while(close_fds_cnt) true_close(close_fds[--close_fds_cnt]);
 	while(close_range_buffer_cnt) {
@@ -322,6 +388,122 @@ static const char* bool_str(int bool_val) {
 }
 
 #define STR_STARTSWITH(P, LIT) (!strncmp(P, LIT, sizeof(LIT)-1))
+
+static const char *proxy_env_value(const char *name) {
+	const char *v = getenv(name);
+	return (v && *v) ? v : NULL;
+}
+
+/* Parse scheme://[user:pass@]host:port from a proxy environment variable. */
+static int proxy_from_env_url(const char *name, const char *url, proxy_data *pd) {
+	const char *sep = strstr(url, "://");
+	const char *hostport = sep ? sep + 3 : url;
+	proxy_type pt = SOCKS5_TYPE;
+
+	if(sep) {
+		if(!strncasecmp(url, "socks5", 6)) pt = SOCKS5_TYPE;
+		else if(!strncasecmp(url, "socks4", 6)) pt = SOCKS4_TYPE;
+		else if(!strncasecmp(url, "socks", 5)) pt = SOCKS5_TYPE;
+		else if(!strncasecmp(url, "http", 4)) pt = HTTP_TYPE;
+		else {
+			fprintf(stderr, LOG_PREFIX "%s: unsupported proxy scheme '%.*s'\n", name, (int)(sep - url), url);
+			return -1;
+		}
+	}
+
+	const char *at = strchr(hostport, '@');
+	if(at) hostport = at + 1;
+
+	char host[256];
+	int port = 0;
+	if(*hostport == '[') {
+		const char *end = strchr(hostport, ']');
+		if(!end) return -1;
+		size_t hl = (size_t)(end - hostport - 1);
+		if(hl == 0 || hl >= sizeof(host)) return -1;
+		memcpy(host, hostport + 1, hl);
+		host[hl] = 0;
+		if(end[1] == ':') port = atoi(end + 2);
+	} else {
+		const char *colon = strrchr(hostport, ':');
+		if(!colon) return -1;
+		size_t hl = (size_t)(colon - hostport);
+		if(hl == 0 || hl >= sizeof(host)) return -1;
+		memcpy(host, hostport, hl);
+		host[hl] = 0;
+		port = atoi(colon + 1);
+	}
+	if(port <= 0 || port > 65535) {
+		fprintf(stderr, LOG_PREFIX "%s: missing or invalid port\n", name);
+		return -1;
+	}
+
+	memset(pd, 0, sizeof(*pd));
+	pd->ps = PLAY_STATE;
+	pd->pt = pt;
+	pd->port = htons((unsigned short)port);
+	pd->ip.is_v6 = !!strchr(host, ':');
+	if(inet_pton(pd->ip.is_v6 ? AF_INET6 : AF_INET, host, pd->ip.addr.v6) != 1) {
+		fprintf(stderr, LOG_PREFIX "%s: proxy host must be a numeric IP address: %s\n", name, host);
+		return -1;
+	}
+	char ipbuf[INET6_ADDRSTRLEN] = "?";
+	inet_ntop(pd->ip.is_v6 ? AF_INET6 : AF_INET, pd->ip.addr.v6, ipbuf, sizeof(ipbuf));
+	const char *typestr = pt == SOCKS5_TYPE ? "socks5" : pt == SOCKS4_TYPE ? "socks4" : "http";
+	proxychains_write_log(LOG_PREFIX "using proxy from %s: %s %s:%d\n", name, typestr, ipbuf, port);
+	return 0;
+}
+
+static int chain_from_env(proxy_data *pd, unsigned int *proxy_count, chain_type *ct) {
+	static const char *names[] = {
+		PROXYCHAINS_PROXY_ENV_VAR,
+		"SOCKS_PROXY", "socks_proxy",
+		"ALL_PROXY", "all_proxy",
+		"HTTPS_PROXY", "https_proxy",
+		"HTTP_PROXY", "http_proxy",
+		NULL
+	};
+	for(int i = 0; names[i]; i++) {
+		const char *v = proxy_env_value(names[i]);
+		if(v && proxy_from_env_url(names[i], v, pd) == 0) {
+			/* Keep the resolved proxy for child processes: the public
+			 * proxy variables are removed from the environment below. */
+			setenv(PROXYCHAINS_PROXY_ENV_VAR, v, 1);
+			*proxy_count = 1;
+			*ct = STRICT_TYPE;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+/* Local networks that must not be sent through the proxy when running
+ * without a configuration file. */
+static void add_default_localnet(void) {
+	static const struct { const char *addr, *mask; } v4[] = {
+		{"127.0.0.0", "255.0.0.0"},
+		{"10.0.0.0", "255.0.0.0"},
+		{"172.16.0.0", "255.240.0.0"},
+		{"192.168.0.0", "255.255.0.0"},
+	};
+	for(size_t i = 0; i < sizeof(v4)/sizeof(v4[0]) && num_localnet_addr < MAX_LOCALNET; i++) {
+		localaddr_arg *la = &localnet_addr[num_localnet_addr];
+		memset(la, 0, sizeof(*la));
+		la->family = AF_INET;
+		if(inet_pton(AF_INET, v4[i].addr, &la->in_addr) == 1 &&
+		   inet_pton(AF_INET, v4[i].mask, &la->in_mask) == 1)
+			num_localnet_addr++;
+	}
+	if(num_localnet_addr < MAX_LOCALNET) {
+		localaddr_arg *la = &localnet_addr[num_localnet_addr];
+		memset(la, 0, sizeof(*la));
+		la->family = AF_INET6;
+		la->in6_prefix = 128;
+		if(inet_pton(AF_INET6, "::1", &la->in6_addr) == 1)
+			num_localnet_addr++;
+	}
+}
+
 /* get configuration from config file */
 static void get_chain_data(proxy_data * pd, unsigned int *proxy_count, chain_type * ct) {
 	int count = 0, port_n = 0, list = 0;
@@ -344,6 +526,19 @@ static void get_chain_data(proxy_data * pd, unsigned int *proxy_count, chain_typ
 	*ct = DYNAMIC_TYPE;
 
 	env = get_config_path(getenv(PROXYCHAINS_CONF_FILE_ENV_VAR), buf, sizeof(buf));
+	if(env == NULL) {
+		if(chain_from_env(pd, proxy_count, ct) != 0) {
+			fprintf(stderr, LOG_PREFIX "no configuration file and no proxy environment variables found\n");
+			exit(1);
+		}
+		add_default_localnet();
+		/* Match the defaults used by the stock configuration: libc DNS
+		 * (proxy_dns disabled) and a more forgiving read timeout. */
+		tcp_read_time_out = 15000;
+		tcp_connect_time_out = 8000;
+		proxychains_got_chain_data = 1;
+		return;
+	}
 	if( ( file = fopen(env, "r") ) == NULL )
 	{
 	        perror("couldnt read configuration file");
@@ -524,6 +719,10 @@ inv_host:
 					proxychains_max_chain = (len ? len : 1);
 				} else if(!strcmp(buff, "quiet_mode")) {
 					proxychains_quiet_mode = 1;
+				} else if(STR_STARTSWITH(buff, "proxy_env")) {
+					char value[16];
+					if(sscanf(buff, "%*s %15s", value) == 1)
+						proxychains_unset_proxy_env = strcmp(value, "on") != 0;
 				} else if(STR_STARTSWITH(buff, "udp_proxy_ports")) {
 				unsigned int lo = 0, hi = 0;
 				char *args = buff + sizeof("udp_proxy_ports") - 1;
@@ -708,6 +907,49 @@ HOOKFUNC(void, uv_close, uv_handle_t* handle, uv_close_cb close_cb){
 
 static int is_v4inv6(const struct in6_addr *a) {
 	return !memcmp(a->s6_addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
+}
+
+/* Fill the caller's sockaddr with the real UDP peer address taken from the
+ * SOCKS5 header. If the datagram arrived on an AF_INET6 socket, keep the
+ * IPv4-mapped IPv6 form so the caller does not see a family change. */
+static int fill_udp_src_addr(struct sockaddr *dst, socklen_t *dstlen,
+                             const struct sockaddr *orig, ip_type src_ip,
+                             unsigned short src_port) {
+	if (!dst || !dstlen) return 0;
+	int orig_v6 = orig && orig->sa_family == AF_INET6;
+	if (src_ip.is_v6 && !is_v4inv6((struct in6_addr *)src_ip.addr.v6)) {
+		if (*dstlen < (socklen_t)sizeof(struct sockaddr_in6)) return -1;
+		struct sockaddr_in6 *a = (struct sockaddr_in6 *)dst;
+		memset(a, 0, sizeof(*a));
+		a->sin6_family = AF_INET6;
+		a->sin6_port = src_port;
+		memcpy(a->sin6_addr.s6_addr, src_ip.addr.v6, 16);
+		*dstlen = sizeof(*a);
+		return 0;
+	}
+	unsigned char v4[4];
+	if (src_ip.is_v6) memcpy(v4, src_ip.addr.v6 + 12, 4);
+	else memcpy(v4, src_ip.addr.v4.octet, 4);
+	if (orig_v6) {
+		if (*dstlen < (socklen_t)sizeof(struct sockaddr_in6)) return -1;
+		struct sockaddr_in6 *a = (struct sockaddr_in6 *)dst;
+		memset(a, 0, sizeof(*a));
+		a->sin6_family = AF_INET6;
+		a->sin6_port = src_port;
+		a->sin6_addr.s6_addr[10] = 0xff;
+		a->sin6_addr.s6_addr[11] = 0xff;
+		memcpy(&a->sin6_addr.s6_addr[12], v4, 4);
+		*dstlen = sizeof(*a);
+		return 0;
+	}
+	if (*dstlen < (socklen_t)sizeof(struct sockaddr_in)) return -1;
+	struct sockaddr_in *a4 = (struct sockaddr_in *)dst;
+	memset(a4, 0, sizeof(*a4));
+	a4->sin_family = AF_INET;
+	a4->sin_port = src_port;
+	memcpy(&a4->sin_addr, v4, 4);
+	*dstlen = sizeof(*a4);
+	return 0;
 }
 
 static void intsort(int *a, int n) {
@@ -1116,6 +1358,77 @@ HOOKFUNC(struct hostent*, gethostbyaddr, const void *addr, socklen_t len, int ty
 #   define MSG_FASTOPEN 0x20000000
 #endif
 
+/* Common destination handling for the UDP send hooks.
+ * Returns 1 if the datagram must be sent directly (localnet or not proxied),
+ * 0 if it should be relayed through SOCKS, or -1 on error.
+ * On success dest_ip and port (host byte order) describe the SOCKS target. */
+static int udp_send_prepare(const struct sockaddr *dest, ip_type *dest_ip, unsigned short *port_out) {
+	int v6 = dest->sa_family == AF_INET6;
+	const struct in_addr *p_addr_in = &((const struct sockaddr_in *)dest)->sin_addr;
+	const struct in6_addr *p_addr_in6 = &((const struct sockaddr_in6 *)dest)->sin6_addr;
+	struct in_addr v4inv6;
+	dnat_arg *dnat = NULL;
+	unsigned short port;
+	size_t i;
+
+	port = v6 ? ntohs(((const struct sockaddr_in6 *)dest)->sin6_port)
+	          : ntohs(((const struct sockaddr_in *)dest)->sin_port);
+	if(v6 && is_v4inv6(p_addr_in6)) {
+		memcpy(&v4inv6.s_addr, &p_addr_in6->s6_addr[12], 4);
+		v6 = 0;
+		p_addr_in = &v4inv6;
+	}
+	if(!v6 && !memcmp(p_addr_in, "\0\0\0\0", 4)) {
+		errno = ECONNREFUSED;
+		return -1;
+	}
+	if(!udp_port_is_proxied(port))
+		return 1;
+
+	int remote_dns_connect = !v6 && (ntohl(p_addr_in->s_addr) >> 24 == remote_dns_subnet);
+
+	/* more specific DNAT rules first */
+	if(!v6 && !remote_dns_connect) {
+		for(i = 0; i < num_dnats && !dnat; i++)
+			if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
+				if(dnats[i].orig_port && dnats[i].orig_port == port)
+					dnat = &dnats[i];
+		for(i = 0; i < num_dnats && !dnat; i++)
+			if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
+				if(!dnats[i].orig_port)
+					dnat = &dnats[i];
+	}
+	if(dnat) {
+		p_addr_in = &dnat->new_dst;
+		if(dnat->new_port)
+			port = dnat->new_port;
+	}
+
+	for(i = 0; i < num_localnet_addr && !remote_dns_connect; i++) {
+		if(localnet_addr[i].port && localnet_addr[i].port != port)
+			continue;
+		if(localnet_addr[i].family != (v6 ? AF_INET6 : AF_INET))
+			continue;
+		if(v6) {
+			size_t prefix_bytes = localnet_addr[i].in6_prefix / CHAR_BIT;
+			size_t prefix_bits = localnet_addr[i].in6_prefix % CHAR_BIT;
+			if(prefix_bytes && memcmp(p_addr_in6->s6_addr, localnet_addr[i].in6_addr.s6_addr, prefix_bytes) != 0)
+				continue;
+			if(prefix_bits && (p_addr_in6->s6_addr[prefix_bytes] ^ localnet_addr[i].in6_addr.s6_addr[prefix_bytes]) >> (CHAR_BIT - prefix_bits))
+				continue;
+		} else {
+			if((p_addr_in->s_addr ^ localnet_addr[i].in_addr.s_addr) & localnet_addr[i].in_mask.s_addr)
+				continue;
+		}
+		return 1;
+	}
+
+	dest_ip->is_v6 = v6;
+	memcpy(dest_ip->addr.v6, v6 ? (const void*)p_addr_in6 : (const void*)p_addr_in, v6 ? 16 : 4);
+	*port_out = port;
+	return 0;
+}
+
 HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	       const struct sockaddr *dest_addr, socklen_t addrlen) {
 	INIT();
@@ -1144,7 +1457,7 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	DEBUGDECL(char str[256]);
 
 	// Check that sockfd is a SOCK_DGRAM socket with an AF_INET or AF_INET6 address
-	int socktype = 0, ret = 0;
+	int socktype = 0;
 	socklen_t optlen = 0;
 	optlen = sizeof(socktype);
 	sa_family_t fam = SOCKFAMILY(*dest_addr);
@@ -1153,78 +1466,22 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 		return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
 	}
 
-	// Here we have a SOCK_DRGAM socket with an AF_INET or AF_INET6 address
+	// Here we have a SOCK_DGRAM socket with an AF_INET or AF_INET6 address
 	ip_type dest_ip;
-	struct in_addr *p_addr_in;
-	struct in6_addr *p_addr_in6;
-	dnat_arg *dnat = NULL;
-	size_t i;
-	int remote_dns_connect = 0;
 	unsigned short port;
-	int v6 = dest_ip.is_v6 = fam == AF_INET6;
-
-	p_addr_in = &((struct sockaddr_in *) dest_addr)->sin_addr;
-	p_addr_in6 = &((struct sockaddr_in6 *) dest_addr)->sin6_addr;
-	port = !v6 ? ntohs(((struct sockaddr_in *) dest_addr)->sin_port)
-	           : ntohs(((struct sockaddr_in6 *) dest_addr)->sin6_port);
-	struct in_addr v4inv6;
-	if(v6 && is_v4inv6(p_addr_in6)) {
-		memcpy(&v4inv6.s_addr, &p_addr_in6->s6_addr[12], 4);
-		v6 = dest_ip.is_v6 = 0;
-		p_addr_in = &v4inv6;
-	}
-	if(!v6 && !memcmp(p_addr_in, "\0\0\0\0", 4)) {
-		errno = ECONNREFUSED;
-		return -1;
-	}
-
-	PDEBUG("target: %s\n", inet_ntop(v6 ? AF_INET6 : AF_INET, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, str, sizeof(str)));
-	PDEBUG("port: %d\n", port);
-	PDEBUG("client socket: %d\n", sockfd);
-	if(!udp_port_is_proxied(port))
-		return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
-	PDEBUG("trying to send %lu bytes : ", len);
-	DUMP_BUFFER(buf, len);
-
-	// check if connect called from proxydns
-    remote_dns_connect = !v6 && (ntohl(p_addr_in->s_addr) >> 24 == remote_dns_subnet);
-
-	// more specific first
-	if (!v6) for(i = 0; i < num_dnats && !remote_dns_connect && !dnat; i++)
-		if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-			if(dnats[i].orig_port && (dnats[i].orig_port == port))
-				dnat = &dnats[i];
-
-	if (!v6) for(i = 0; i < num_dnats && !remote_dns_connect && !dnat; i++)
-		if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-			if(!dnats[i].orig_port)
-				dnat = &dnats[i];
-
-	if (dnat) {
-		p_addr_in = &dnat->new_dst;
-		if (dnat->new_port)
-			port = dnat->new_port;
-	}
-
-	for(i = 0; i < num_localnet_addr && !remote_dns_connect; i++) {
-		if (localnet_addr[i].port && localnet_addr[i].port != port)
-			continue;
-		if (localnet_addr[i].family != (v6 ? AF_INET6 : AF_INET))
-			continue;
-		if (v6) {
-			size_t prefix_bytes = localnet_addr[i].in6_prefix / CHAR_BIT;
-			size_t prefix_bits = localnet_addr[i].in6_prefix % CHAR_BIT;
-			if (prefix_bytes && memcmp(p_addr_in6->s6_addr, localnet_addr[i].in6_addr.s6_addr, prefix_bytes) != 0)
-				continue;
-			if (prefix_bits && (p_addr_in6->s6_addr[prefix_bytes] ^ localnet_addr[i].in6_addr.s6_addr[prefix_bytes]) >> (CHAR_BIT - prefix_bits))
-				continue;
-		} else {
-			if((p_addr_in->s_addr ^ localnet_addr[i].in_addr.s_addr) & localnet_addr[i].in_mask.s_addr)
-				continue;
-		}
+	int v6;
+	int prep = udp_send_prepare(dest_addr, &dest_ip, &port);
+	if(prep != 0) {
+		if(prep < 0)
+			return -1;
 		PDEBUG("accessing localnet using true_sendto\n");
 		return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
 	}
+	PDEBUG("target: %s\n", inet_ntop(dest_ip.is_v6 ? AF_INET6 : AF_INET, dest_ip.is_v6 ? (void*)dest_ip.addr.v6 : (void*)dest_ip.addr.v4.octet, str, sizeof(str)));
+	PDEBUG("port: %d\n", port);
+	PDEBUG("client socket: %d\n", sockfd);
+	PDEBUG("trying to send %lu bytes : ", len);
+	DUMP_BUFFER(buf, len);
 
 	// Check if a chain of UDP relay is already opened for this socket
 	PDEBUG("waiting for mutex\n");
@@ -1243,12 +1500,8 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 		relay_chain->sockfd = sockfd;
 		add_relay_chain(&relay_chains, relay_chain);
 		DUMP_RELAY_CHAINS_LIST(relay_chains);
-		memcpy(dest_ip.addr.v6, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, v6?16:4);
 		log_udp_target(sockfd, dest_ip, htons(port));
 	}
-	
-
-	memcpy(dest_ip.addr.v6, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, v6?16:4);
 
 	char send_buffer[65535];
 	size_t send_buffer_len = sizeof(send_buffer);
@@ -1276,6 +1529,16 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	};
 	if(v6) memcpy(&addr6.sin6_addr.s6_addr, relay_chain->head->bnd_addr.addr.v6, 16);
 
+	/* Wine connects UDP sockets in wineserver, so the kernel socket may still
+	 * be connected to the real peer. Redirect it to the relay and remember the
+	 * real peer so recv*() and getpeername() keep seeing the real address. */
+	struct sockaddr_storage _kpeer;
+	socklen_t _kpeer_len = sizeof(_kpeer);
+	if (true_getpeername(sockfd, (struct sockaddr *)&_kpeer, &_kpeer_len) == 0 &&
+	    !is_from_chain_head(*relay_chain, (struct sockaddr *)&_kpeer)) {
+		set_connected_peer_addr(relay_chain, (struct sockaddr *)&_kpeer, _kpeer_len);
+		true_connect(sockfd, (struct sockaddr *)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
+	}
 
 	//Drop the MSG_DONTROUTE flag if it exists
 	if(flags & MSG_DONTROUTE){
@@ -1291,17 +1554,6 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 		return -1;
 	}
 	MUTEX_UNLOCK(&relay_chains_mutex);
-
-	/* Wine connects UDP sockets in wineserver, so the kernel socket may still
-	 * be connected to the real peer. Redirect it to the relay and remember the
-	 * real peer so recv*() and getpeername() keep seeing the real address. */
-	struct sockaddr_storage _kpeer;
-	socklen_t _kpeer_len = sizeof(_kpeer);
-	if (true_getpeername(sockfd, (struct sockaddr *)&_kpeer, &_kpeer_len) == 0 &&
-	    !is_from_chain_head(*relay_chain, (struct sockaddr *)&_kpeer)) {
-		set_connected_peer_addr(relay_chain, (struct sockaddr *)&_kpeer, _kpeer_len);
-		true_connect(sockfd, (struct sockaddr *)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
-	}
 
 	ssize_t sent = 0;
 	sent = true_sendto(sockfd, send_buffer, send_buffer_len, flags, (struct sockaddr*)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
@@ -1345,7 +1597,7 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 
 
 	DEBUGDECL(char str[256]);
-	int socktype = 0, ret = 0;
+	int socktype = 0;
 	socklen_t optlen = 0;
 	optlen = sizeof(socktype);
 	sa_family_t fam = SOCKFAMILY(dest_addr);
@@ -1358,75 +1610,18 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	DUMP_BUFFER(&dest_addr, addrlen);
 	
 	ip_type dest_ip;
-	struct in_addr *p_addr_in;
-	struct in6_addr *p_addr_in6;
-	dnat_arg *dnat = NULL;
-	size_t i;
-	int remote_dns_connect = 0;
 	unsigned short port;
-	int v6 = dest_ip.is_v6 = fam == AF_INET6;
-
-	p_addr_in = &((struct sockaddr_in *) &dest_addr)->sin_addr;
-	p_addr_in6 = &((struct 
-	sockaddr_in6 *) &dest_addr)->sin6_addr;
-	port = !v6 ? ntohs(((struct sockaddr_in *) &dest_addr)->sin_port)
-	           : ntohs(((struct sockaddr_in6 *) &dest_addr)->sin6_port);
-	struct in_addr v4inv6;
-	if(v6 && is_v4inv6(p_addr_in6)) {
-		memcpy(&v4inv6.s_addr, &p_addr_in6->s6_addr[12], 4);
-		v6 = dest_ip.is_v6 = 0;
-		p_addr_in = &v4inv6;
-	}
-	if(!v6 && !memcmp(p_addr_in, "\0\0\0\0", 4)) {
-		errno = ECONNREFUSED;
-		return -1;
-	}
-
-	PDEBUG("target: %s\n", inet_ntop(v6 ? AF_INET6 : AF_INET, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, str, sizeof(str)));
-	PDEBUG("port: %d\n", port);
-	PDEBUG("client socket: %d\n", sockfd);
-	if(!udp_port_is_proxied(port))
-		return true_sendmsg(sockfd, msg, flags);
-
-	// check if connect called from proxydns
-        remote_dns_connect = !v6 && (ntohl(p_addr_in->s_addr) >> 24 == remote_dns_subnet);
-
-	// more specific first
-	if (!v6) for(i = 0; i < num_dnats && !remote_dns_connect && !dnat; i++)
-		if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-			if(dnats[i].orig_port && (dnats[i].orig_port == port))
-				dnat = &dnats[i];
-
-	if (!v6) for(i = 0; i < num_dnats && !remote_dns_connect && !dnat; i++)
-		if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-			if(!dnats[i].orig_port)
-				dnat = &dnats[i];
-
-	if (dnat) {
-		p_addr_in = &dnat->new_dst;
-		if (dnat->new_port)
-			port = dnat->new_port;
-	}
-
-	for(i = 0; i < num_localnet_addr && !remote_dns_connect; i++) {
-		if (localnet_addr[i].port && localnet_addr[i].port != port)
-			continue;
-		if (localnet_addr[i].family != (v6 ? AF_INET6 : AF_INET))
-			continue;
-		if (v6) {
-			size_t prefix_bytes = localnet_addr[i].in6_prefix / CHAR_BIT;
-			size_t prefix_bits = localnet_addr[i].in6_prefix % CHAR_BIT;
-			if (prefix_bytes && memcmp(p_addr_in6->s6_addr, localnet_addr[i].in6_addr.s6_addr, prefix_bytes) != 0)
-				continue;
-			if (prefix_bits && (p_addr_in6->s6_addr[prefix_bytes] ^ localnet_addr[i].in6_addr.s6_addr[prefix_bytes]) >> (CHAR_BIT - prefix_bits))
-				continue;
-		} else {
-			if((p_addr_in->s_addr ^ localnet_addr[i].in_addr.s_addr) & localnet_addr[i].in_mask.s_addr)
-				continue;
-		}
+	int v6;
+	int prep = udp_send_prepare((struct sockaddr *)&dest_addr, &dest_ip, &port);
+	if(prep != 0) {
+		if(prep < 0)
+			return -1;
 		PDEBUG("accessing localnet using true_sendmsg\n");
 		return true_sendmsg(sockfd, msg, flags);
 	}
+	PDEBUG("target: %s\n", inet_ntop(dest_ip.is_v6 ? AF_INET6 : AF_INET, dest_ip.is_v6 ? (void*)dest_ip.addr.v6 : (void*)dest_ip.addr.v4.octet, str, sizeof(str)));
+	PDEBUG("port: %d\n", port);
+	PDEBUG("client socket: %d\n", sockfd);
 
 	// Check if a chain of UDP relay is already opened for this socket
 	PDEBUG("waiting for mutex\n");
@@ -1445,13 +1640,8 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 		relay_chain->sockfd = sockfd;
 		add_relay_chain(&relay_chains, relay_chain);
 		DUMP_RELAY_CHAINS_LIST(relay_chains);
-		memcpy(dest_ip.addr.v6, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, v6?16:4);
 		log_udp_target(sockfd, dest_ip, htons(port));
 	}
-	
-
-	memcpy(dest_ip.addr.v6, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, v6?16:4);
-
 
 	// Allocate buffer for header creation
 	char send_buffer[65535]; //TODO maybe we can do better about size ? 
@@ -1577,7 +1767,7 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 
 
 	DEBUGDECL(char str[256]);
-	int socktype = 0, ret = 0;
+	int socktype = 0;
 	socklen_t optlen = 0;
 	optlen = sizeof(socktype);
 	sa_family_t fam = SOCKFAMILY(first_dest_addr);
@@ -1664,76 +1854,20 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 		}
 
 		ip_type dest_ip;
-		struct in_addr *p_addr_in;
-		struct in6_addr *p_addr_in6;
-		dnat_arg *dnat = NULL;
-		size_t i;
-		int remote_dns_connect = 0;
 		unsigned short port;
-		int v6 = dest_ip.is_v6 = fam == AF_INET6;
-
-		p_addr_in = &((struct sockaddr_in *) &dest_addr)->sin_addr;
-		p_addr_in6 = &((struct 
-		sockaddr_in6 *) &dest_addr)->sin6_addr;
-		port = !v6 ? ntohs(((struct sockaddr_in *) &dest_addr)->sin_port)
-				: ntohs(((struct sockaddr_in6 *) &dest_addr)->sin6_port);
-		struct in_addr v4inv6;
-		if(v6 && is_v4inv6(p_addr_in6)) {
-			memcpy(&v4inv6.s_addr, &p_addr_in6->s6_addr[12], 4);
-			v6 = dest_ip.is_v6 = 0;
-			p_addr_in = &v4inv6;
-		}
-		if(!v6 && !memcmp(p_addr_in, "\0\0\0\0", 4)) {
-			errno = ECONNREFUSED;
-			goto cleanCurrentLoop;
-		}
-
-		PDEBUG("message %d/%d\n", msg_index+1, vlen);
-		PDEBUG("target: %s\n", inet_ntop(v6 ? AF_INET6 : AF_INET, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, str, sizeof(str)));
-		PDEBUG("port: %d\n", port);
-		PDEBUG("client socket: %d\n", sockfd);		
-
-		// check if connect called from proxydns
-		remote_dns_connect = !v6 && (ntohl(p_addr_in->s_addr) >> 24 == remote_dns_subnet);
-
-		// more specific first
-		if (!v6) for(i = 0; i < num_dnats && !remote_dns_connect && !dnat; i++)
-			if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-				if(dnats[i].orig_port && (dnats[i].orig_port == port))
-					dnat = &dnats[i];
-
-		if (!v6) for(i = 0; i < num_dnats && !remote_dns_connect && !dnat; i++)
-			if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-				if(!dnats[i].orig_port)
-					dnat = &dnats[i];
-
-		if (dnat) {
-			p_addr_in = &dnat->new_dst;
-			if (dnat->new_port)
-				port = dnat->new_port;
-		}
-
-		for(i = 0; i < num_localnet_addr && !remote_dns_connect; i++) {
-			if (localnet_addr[i].port && localnet_addr[i].port != port)
-				continue;
-			if (localnet_addr[i].family != (v6 ? AF_INET6 : AF_INET))
-				continue;
-			if (v6) {
-				size_t prefix_bytes = localnet_addr[i].in6_prefix / CHAR_BIT;
-				size_t prefix_bits = localnet_addr[i].in6_prefix % CHAR_BIT;
-				if (prefix_bytes && memcmp(p_addr_in6->s6_addr, localnet_addr[i].in6_addr.s6_addr, prefix_bytes) != 0)
-					continue;
-				if (prefix_bits && (p_addr_in6->s6_addr[prefix_bytes] ^ localnet_addr[i].in6_addr.s6_addr[prefix_bytes]) >> (CHAR_BIT - prefix_bits))
-					continue;
-			} else {
-				if((p_addr_in->s_addr ^ localnet_addr[i].in_addr.s_addr) & localnet_addr[i].in_mask.s_addr)
-					continue;
-			}
+		int v6;
+		int prep = udp_send_prepare((struct sockaddr *)&dest_addr, &dest_ip, &port);
+		if(prep != 0){
+			if(prep < 0)
+				errno = ECONNREFUSED;
 			PDEBUG("message %d/%d is accessing localnet\n", msg_index, vlen);
 			goto cleanCurrentLoop;
 		}
 
-		memcpy(dest_ip.addr.v6, v6 ? (void*)p_addr_in6 : (void*)p_addr_in, v6?16:4);
+		PDEBUG("message %d/%d\n", msg_index+1, vlen);
+		PDEBUG("target: %s\n", inet_ntop(dest_ip.is_v6 ? AF_INET6 : AF_INET, dest_ip.is_v6 ? (void*)dest_ip.addr.v6 : (void*)dest_ip.addr.v4.octet, str, sizeof(str)));
+		PDEBUG("port: %d\n", port);
+		PDEBUG("client socket: %d\n", sockfd);
 
 		// Allocate buffer for header creation
 		
@@ -1869,6 +2003,29 @@ freeAndExit:
 	return nmsg;
 }
 
+/* Classify and decapsulate one received datagram. Must be called with
+ * relay_chains_mutex held.
+ * Returns 1 on success, 0 if the packet must be passed through unmodified,
+ * -1 if it looked like a relay packet but could not be decoded. */
+static int udp_recv_decapsulate(int sockfd, const struct sockaddr *from,
+                                void *buffer, size_t len,
+                                ip_type *src_ip, unsigned short *src_port,
+                                void **udp_data, size_t *udp_data_len) {
+	udp_relay_chain *chain = get_relay_chain(relay_chains, sockfd);
+	if(chain == NULL || !is_from_chain_head(*chain, (struct sockaddr *)from))
+		chain = find_relay_chain_by_source(&relay_chains, (struct sockaddr *)from);
+	if(chain == NULL) {
+		if(proxychains_proxy_count == 1 && is_from_proxy_ip(from) &&
+		   unsocksify_single_udp_packet(buffer, len, src_ip, src_port, udp_data, udp_data_len) == 0)
+			return 1;
+		return 0;
+	}
+	if(unsocksify_udp_packet(buffer, len, *chain, src_ip, src_port, udp_data) != SUCCESS)
+		return -1;
+	*udp_data_len = len - (size_t)((char *)*udp_data - (char *)buffer);
+	return 1;
+}
+
 HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 
 
@@ -1931,6 +2088,8 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 		PDEBUG("true_recvmsg returned -1, errno: %d, %s\n", errno,strerror(errno));
 		return -1;
 	}
+	if(proxychains_proxy_count == 1 && is_from_proxy_ip((struct sockaddr*)tmp_msg.msg_name))
+		log_udp_raw("recvmsg", sockfd, (struct sockaddr*)tmp_msg.msg_name, bytes_received, (unsigned char*)buffer);
 	if(RECV_BUFFER_SIZE == bytes_received){
 		PDEBUG("UDP PACKET SHOULD NOT BE THAT BIG\n");
 	}
@@ -1942,50 +2101,37 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 	msg->msg_flags = tmp_msg.msg_flags;
 
 	PDEBUG("successful recvmsg(), %d bytes received\n", bytes_received);
-	//Check that the packet was received from the first relay of the chain
 	DUMP_BUFFER(tmp_msg.msg_name, tmp_msg.msg_namelen);
-	MUTEX_LOCK(&relay_chains_mutex);
-	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
-	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr *)(tmp_msg.msg_name))){
-		udp_relay_chain* by_src = find_relay_chain_by_source(&relay_chains, (struct sockaddr *)(tmp_msg.msg_name));
-		if(by_src){
-			relay_chain = by_src;
-			PDEBUG("found relay chain by source address\n");
-		}
-	}
-	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr *)(tmp_msg.msg_name))){
-		PDEBUG("UDP packet not received from the proxy chain's head, transfering it as is\n");
-		// Write the data we received in tmp_msg to msg
-		int written = write_buf_to_iov(buffer, bytes_received, msg->msg_iov, msg->msg_iovlen);
 
-		// Write the addr we received in tmp_msg to msg	
-	    if(msg->msg_name != NULL){
-			socklen_t min = (msg->msg_namelen>tmp_msg.msg_namelen)?tmp_msg.msg_namelen:msg->msg_namelen;
-			memcpy(msg->msg_name, tmp_msg.msg_name, min);
-			msg->msg_namelen = min;
-		}
-		MUTEX_UNLOCK(&relay_chains_mutex);
-		return trunc?bytes_received:written; //if MSG_TRUNC flag is set, return the real length of the packet/datagram even when it was longer than the passed buffer (msg->msg_iov)
-	}
-
-	PDEBUG("packet received from the proxy chain's head\n");
-
-
-	int rc;
 	ip_type src_ip;
 	unsigned short src_port;
 	void* udp_data = NULL;
 	size_t udp_data_len = 0;
-
-	rc = unsocksify_udp_packet(buffer, bytes_received, *relay_chain, &src_ip, &src_port, &udp_data);
+	MUTEX_LOCK(&relay_chains_mutex);
+	int rc = udp_recv_decapsulate(sockfd, (struct sockaddr *)tmp_msg.msg_name,
+	                              buffer, bytes_received, &src_ip, &src_port,
+	                              &udp_data, &udp_data_len);
 	MUTEX_UNLOCK(&relay_chains_mutex);
-	if(rc != SUCCESS){
+
+	if(rc == 0) {
+		PDEBUG("UDP packet not received from the proxy chain's head, transfering it as is\n");
+		// Write the data we received in tmp_msg to msg
+		int written = write_buf_to_iov(buffer, bytes_received, msg->msg_iov, msg->msg_iovlen);
+
+		// Write the addr we received in tmp_msg to msg
+		if(msg->msg_name != NULL){
+			socklen_t min = (msg->msg_namelen>tmp_msg.msg_namelen)?tmp_msg.msg_namelen:msg->msg_namelen;
+			memcpy(msg->msg_name, tmp_msg.msg_name, min);
+			msg->msg_namelen = min;
+		}
+		return trunc?bytes_received:written; //if MSG_TRUNC flag is set, return the real length of the packet/datagram even when it was longer than the passed buffer (msg->msg_iov)
+	}
+	if(rc < 0) {
 		PDEBUG("error unSOCKSing the UDP packet\n");
 		return -1;
 	}
+	log_udp_recv(src_ip, src_port, udp_data_len);
 	PDEBUG("UDP packet successfully unSOCKified\n");
-	udp_data_len = bytes_received - (udp_data - (void*)buffer);
 
 	/*debug*/
 	DEBUGDECL(char str[256]);
@@ -2005,41 +2151,8 @@ HOOKFUNC(ssize_t, recvmsg, int sockfd, struct msghdr *msg, int flags){
 	// Overwrite the addresse in msg with the src_addr retrieved from unsocks_udp_packet();
 	
 	if(msg->msg_name != NULL){
-		struct sockaddr_in* src_addr_v4;
-		struct sockaddr_in6* src_addr_v6;
-
-		if(src_ip.is_v6 && is_v4inv6((struct in6_addr*)src_ip.addr.v6)){
-			PDEBUG("src_ip is v4 in v6 ip\n");
-			if(msg->msg_namelen < sizeof(struct sockaddr_in)){
-				PDEBUG("msg_namelen too short for ipv4\n");
-			}
-			src_addr_v4 = (struct sockaddr_in*)(msg->msg_name);
-			src_addr_v4->sin_family = AF_INET;
-			src_addr_v4->sin_port = src_port;
-			memcpy(&(src_addr_v4->sin_addr.s_addr), src_ip.addr.v6+12, 4);
-			msg->msg_namelen = sizeof(struct sockaddr_in);
-		}
-		else if(src_ip.is_v6){
-			PDEBUG("src_ip is true v6\n");
-			if(msg->msg_namelen < sizeof(struct sockaddr_in6)){
-				PDEBUG("addrlen too short for ipv6\n");
-				return -1;
-			}
-			src_addr_v6 = (struct sockaddr_in6*)(msg->msg_name);
-			src_addr_v6->sin6_family = AF_INET6;
-			src_addr_v6->sin6_port = src_port;
-			memcpy(src_addr_v6->sin6_addr.s6_addr, src_ip.addr.v6, 16);
-			msg->msg_namelen = sizeof(struct sockaddr_in6);
-		}else {
-			if(msg->msg_namelen < sizeof(struct sockaddr_in)){
-				PDEBUG("addrlen too short for ipv4\n");
-			}
-			src_addr_v4 = (struct sockaddr_in*)(msg->msg_name);
-			src_addr_v4->sin_family = AF_INET;
-			src_addr_v4->sin_port = src_port;
-			src_addr_v4->sin_addr.s_addr = (in_addr_t) src_ip.addr.v4.as_int;
-			msg->msg_namelen = sizeof(struct sockaddr_in);
-		} 
+		if(fill_udp_src_addr(msg->msg_name, &msg->msg_namelen, (struct sockaddr*)tmp_msg.msg_name, src_ip, src_port) != 0)
+			PDEBUG("msg_namelen too short to write the source address\n");
 	}
 	PDEBUG("after recv dump : ");
 	DUMP_BUFFER(msg->msg_name, msg->msg_namelen);
@@ -2106,6 +2219,8 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 		PDEBUG("true_recvfrom returned -1\n");
 		return -1;
 	}
+	if(proxychains_proxy_count == 1 && is_from_proxy_ip((struct sockaddr*)&from))
+		log_udp_raw("recvfrom", sockfd, (struct sockaddr*)&from, bytes_received, (unsigned char*)buffer);
 	if(RECV_BUFFER_SIZE == bytes_received){
 		PDEBUG("UDP PACKET SHOULD NOT BE THAT BIG\n");
 	}
@@ -2115,43 +2230,31 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 	
 	//Check that the packet was received from the first relay of the chain
 	// i.e. does from == chain.head.bnd_addr ?
+	void* udp_data = NULL;
+	size_t udp_data_len = 0;
 	MUTEX_LOCK(&relay_chains_mutex);
-	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	PDEBUG("sockfd %d relay chain lookup: %p\n", sockfd, (void*)relay_chain);
-	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr*)&from)){
-		udp_relay_chain* by_src = find_relay_chain_by_source(&relay_chains, (struct sockaddr*)&from);
-		if(by_src){
-			relay_chain = by_src;
-			PDEBUG("found relay chain by source address\n");
-		}
-	}
-	if(relay_chain == NULL || !is_from_chain_head(*relay_chain, (struct sockaddr*)&from)){
+	int rc = udp_recv_decapsulate(sockfd, (struct sockaddr*)&from, buffer, bytes_received,
+	                              &src_ip, &src_port, &udp_data, &udp_data_len);
+	MUTEX_UNLOCK(&relay_chains_mutex);
+
+	if(rc == 0){
 		//TODO: Decide whether we should transfer such packets not coming from the proxy chain
 		PDEBUG("UDP packet not received from the proxy chain's head, transfering it as is\n");
 		int min = (bytes_received <= len)?bytes_received:len;
-	
 		memcpy(buf, buffer, min);
-		if(src_addr != NULL){ 
+		if(src_addr != NULL){
 			socklen_t min_addr_len = (from_len<*addrlen)?from_len:*addrlen;
 			memcpy(src_addr, &from, min_addr_len);
 			*addrlen = min_addr_len;
 		}
-		MUTEX_UNLOCK(&relay_chains_mutex);
 		return trunc?bytes_received:min; //if MSG_TRUNC flag is set, return the real length of the packet/datagram even when it was longer than the passed buffer (buf)
 	}
-	PDEBUG("packet received from the proxy chain's head\n");
-	
-	int rc;
-	void* udp_data = NULL;
-	size_t  udp_data_len = 0;
-	rc = unsocksify_udp_packet(buffer, bytes_received, *relay_chain, &src_ip, &src_port, &udp_data);
-	MUTEX_UNLOCK(&relay_chains_mutex);
-	if(rc != SUCCESS){
+	if(rc < 0){
 		PDEBUG("error unsocksifying the UDP packet\n");
 		return -1;
 	}
+	log_udp_recv(src_ip, src_port, udp_data_len);
 	PDEBUG("UDP packet successfully unsocksifyied\n");
-	udp_data_len = bytes_received - (udp_data - (void*)buffer);
 
 	
 
@@ -2168,41 +2271,8 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
 	memcpy(buf, udp_data, min);
 
 	if(src_addr != NULL){ // No need to fill src_addr if the passed pointer is NULL
-		struct sockaddr_in* src_addr_v4;
-		struct sockaddr_in6* src_addr_v6;
-
-		if(src_ip.is_v6 && is_v4inv6((struct in6_addr*)src_ip.addr.v6)){
-			PDEBUG("src_ip is v4 in v6 ip\n");
-			if(*addrlen < sizeof(struct sockaddr_in)){
-				PDEBUG("addrlen too short for ipv4\n");
-			}
-			src_addr_v4 = (struct sockaddr_in*)src_addr;
-			src_addr_v4->sin_family = AF_INET;
-			src_addr_v4->sin_port = src_port;
-			memcpy(&(src_addr_v4->sin_addr.s_addr), src_ip.addr.v6+12, 4);
-			*addrlen = sizeof(struct sockaddr_in);
-		}
-		else if(src_ip.is_v6){
-			PDEBUG("src_ip is true v6\n");
-			if(*addrlen < sizeof(struct sockaddr_in6)){
-				PDEBUG("addrlen too short for ipv6\n");
-				return -1;
-			}
-			src_addr_v6 = (struct sockaddr_in6*)src_addr;
-			src_addr_v6->sin6_family = AF_INET6;
-			src_addr_v6->sin6_port = src_port;
-			memcpy(src_addr_v6->sin6_addr.s6_addr, src_ip.addr.v6, 16);
-			*addrlen = sizeof(struct sockaddr_in6);
-		}else {
-			if(*addrlen < sizeof(struct sockaddr_in)){
-				PDEBUG("addrlen too short for  ipv4\n");
-			}
-			src_addr_v4 = (struct sockaddr_in*)src_addr;
-			src_addr_v4->sin_family = AF_INET;
-			src_addr_v4->sin_port = src_port;
-			src_addr_v4->sin_addr.s_addr = (in_addr_t) src_ip.addr.v4.as_int;
-			*addrlen = sizeof(struct sockaddr_in);
-		}
+		if(fill_udp_src_addr(src_addr, addrlen, (struct sockaddr*)&from, src_ip, src_port) != 0)
+			PDEBUG("addrlen too short to write the source address\n");
 	}
 
 	PDEBUG("Successful recvfrom() hook\n\n");

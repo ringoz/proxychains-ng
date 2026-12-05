@@ -120,10 +120,8 @@ with a UDP_ASSOCIATE command issued on the tcp_sockfd */
 typedef struct s_udp_relay_node {
 	int tcp_sockfd;	// the tcp socket on which the UDP_ASSOCIATE command has been issued. Closing this fd closes the udp relay.
 	proxy_data pd; // the associated SOCKS5 server
-	ip_type bnd_addr; // the BND_ADDR returned by the udp relay server in the response to the UDP_ASSOCIATE command. 
+	ip_type bnd_addr; // the BND_ADDR returned by the udp relay server in the response to the UDP_ASSOCIATE command.
 	unsigned short bnd_port; // the BND_PORT returned by the udp relay server in the response to the UDP_ASSOCIATE command.
-	ip_type dst_addr; // ?? the DST_ADDR sent in the UDP_ASSOCIATE command.
-	unsigned short dst_port; // ?? the DST_PORT sent in the UDP_ASSOCIATE command.
 	struct s_udp_relay_node * prev;
 	struct s_udp_relay_node * next;
 } udp_relay_node;
@@ -225,14 +223,13 @@ void del_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* chain);
 void add_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* new_chain);
 int free_relay_chain_contents(udp_relay_chain* chain);
 udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, chain_type ct, unsigned int max_chains);
-int send_udp_packet(int sockfd, udp_relay_chain chain, ip_type target_ip, unsigned short target_port, char frag, char * data, unsigned int data_len, int flags);
-int receive_udp_packet(int sockfd, udp_relay_chain chain, ip_type* src_addr, unsigned short* src_port, char* data, unsigned int data_len  );
 size_t get_msg_iov_total_len(struct iovec* iov, size_t iov_len);
 size_t write_buf_to_iov(void* buff, size_t buff_len, struct iovec* iov, size_t iov_len);
 size_t write_iov_to_buf(void* buff, size_t buff_len, struct iovec* iov, size_t iov_len);
 int is_from_chain_head(udp_relay_chain chain, struct sockaddr* src_addr);
 udp_relay_chain* find_relay_chain_by_source(udp_relay_chain_list* chains, struct sockaddr* src_addr);
 int unsocksify_udp_packet(void* in_buffer, size_t in_buffer_len, udp_relay_chain chain, ip_type* src_ip, unsigned short* src_port, void** udp_data);
+int unsocksify_single_udp_packet(void* in_buffer, size_t in_buffer_len, ip_type* src_ip, unsigned short* src_port, void** udp_data, size_t* udp_data_len);
 int socksify_udp_packet(void* udp_data, size_t udp_data_len, udp_relay_chain chain, ip_type dst_ip, unsigned short dst_port, void* buffer, size_t* buffer_len);
 int encapsulate_udp_packet(udp_relay_chain chain, socks5_addr dst_addr, unsigned short dst_port, void* buffer, size_t* buffer_len);
 void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, socklen_t addrlen);

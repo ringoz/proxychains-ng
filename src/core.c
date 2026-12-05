@@ -441,7 +441,6 @@ static int udp_associate(int sock, ip_type* dst_addr, unsigned short dst_port, i
 
 	int len;
 	unsigned char buff[BUFF_SIZE];
-	char ip_buf[INET6_ADDRSTRLEN];
 	
 	int n_methods = ulen ? 2 : 1;
 	buff[0] = 5;	// version
@@ -704,16 +703,21 @@ void cast_socks5addr_v4inv6_to_v4(socks5_addr* addr){
 }
 
 int compare_iptype_sockaddr(ip_type addr1, struct sockaddr* addr2){
-	if(addr1.is_v6 && (((struct sockaddr_in6 *)addr2)->sin6_family == AF_INET6)){
-		//Both are IPv6
+	if(!addr2) return 0;
+	if(addr1.is_v6){
+		if(addr2->sa_family != AF_INET6) return 0;
 		return !memcmp(((struct sockaddr_in6 *)addr2)->sin6_addr.s6_addr, addr1.addr.v6, 16);
-	} else if(!addr1.is_v6 && (((struct sockaddr_in *)addr2)->sin_family == AF_INET)){
-		//Both are IPv4
-		return ((uint32_t)(((struct sockaddr_in *)addr2)->sin_addr.s_addr) == addr1.addr.v4.as_int);
-	} else {
-		// Not the same address type
-		return 0;
 	}
+	if(addr2->sa_family == AF_INET){
+		return ((uint32_t)(((struct sockaddr_in *)addr2)->sin_addr.s_addr) == addr1.addr.v4.as_int);
+	}
+	if(addr2->sa_family == AF_INET6){
+		const struct in6_addr *a6 = &((struct sockaddr_in6 *)addr2)->sin6_addr;
+		/* IPv4-mapped IPv6 source: ::ffff:a.b.c.d */
+		if(IN6_IS_ADDR_V4MAPPED(a6))
+			return !memcmp(a6->s6_addr + 12, addr1.addr.v4.octet, 4);
+	}
+	return 0;
 }
 
 int compare_socks5_addr_iptype(socks5_addr addr1, ip_type addr2){
@@ -863,6 +867,25 @@ int unsocksify_udp_packet(void* in_buffer, size_t in_buffer_len, udp_relay_chain
 		src_ip->addr.v4.as_int = src_addr.addr.v4.as_int;
 	}
 	
+	return 0;
+}
+
+int unsocksify_single_udp_packet(void* in_buffer, size_t in_buffer_len, ip_type* src_ip, unsigned short* src_port, void** udp_data, size_t* udp_data_len){
+	unsigned char* b = in_buffer;
+	if(in_buffer_len < 5 || b[0] != 0 || b[1] != 0)
+		return -1;
+	socks5_addr src_addr;
+	char frag = 0;
+	int h = read_udp_header((char*)in_buffer, in_buffer_len, &src_addr, src_port, &frag);
+	if(h < 0 || frag != 0 || (size_t)h > in_buffer_len || src_addr.atyp == ATYP_DOM)
+		return -1;
+	src_ip->is_v6 = (src_addr.atyp == ATYP_V6);
+	if(src_ip->is_v6)
+		memcpy(src_ip->addr.v6, src_addr.addr.v6, 16);
+	else
+		src_ip->addr.v4 = src_addr.addr.v4;
+	*udp_data = b + h;
+	*udp_data_len = in_buffer_len - h;
 	return 0;
 }
 
@@ -1289,11 +1312,11 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 	PFUNC();
 	// Allocate memory for the new node structure
 	udp_relay_node * new_node = NULL;
-	if(NULL == (new_node = (udp_relay_node *)malloc(sizeof(udp_relay_node)))){
+	if(NULL == (new_node = (udp_relay_node *)calloc(1, sizeof(*new_node)))){
 		PDEBUG("error malloc new node\n");
 		return -1;
 	}
-	new_node->next = NULL;
+	new_node->tcp_sockfd = -1;
 
 	
 	udp_relay_node * tmp = chain->head;
@@ -1373,8 +1396,9 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 int free_relay_chain_contents(udp_relay_chain* chain){
 	if(NULL != chain->connected_peer_addr){
 		free(chain->connected_peer_addr);
-		chain->connected_peer_addr = NULL; 
+		chain->connected_peer_addr = NULL;
 	}
+	chain->connected_peer_addr_len = 0;
 
 	if(chain->head == NULL){
 		return SUCCESS;
@@ -1401,19 +1425,12 @@ udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, cha
 	PFUNC();
 	// Allocate memory for the new relay chain
 	udp_relay_chain * new_chain = NULL;
-	if(NULL == (new_chain = (udp_relay_chain *)malloc(sizeof(udp_relay_chain)))){
+	if(NULL == (new_chain = (udp_relay_chain *)calloc(1, sizeof(*new_chain)))){
 		PDEBUG("error malloc new chain\n");
 		return NULL;
 	}
 
-	new_chain->head = NULL;
 	new_chain->sockfd = -1;
-	new_chain->cookie = 0;
-	new_chain->inode = 0;
-	new_chain->connected_peer_addr = NULL;
-	new_chain->connected_peer_addr_len = -1;
-
-	
 	unsigned int alive_count = 0;
 	unsigned int offset = 0;
 	proxy_data *p1;
@@ -1433,6 +1450,7 @@ udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, cha
 		alive_count = calc_alive(pd, proxy_count);
 		offset = 0;
 		PDEBUG("opening STRICT_TYPE relay chain, alive_count=%d, offset=%d\n", alive_count, offset);
+		(void)alive_count;
 		while((p1 = select_proxy(FIFOLY, pd, proxy_count, &offset))) {
 			if(SUCCESS != add_node_to_chain(p1, new_chain)) {
 				PDEBUG("add_node_to_chain failed\n");
@@ -1461,44 +1479,20 @@ udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, cha
 	return NULL;
 }
 
-// Checks the address family of addr, allocates a matching structure and keeps a pointer to it in the chain structure to store the address of the connected peer
+/* Store a copy of the peer address the client socket was connected to.
+ * The previous copy (if any) is released, so repeated calls do not leak. */
 void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, socklen_t addrlen){
-	
-	sa_family_t fam = ((struct sockaddr_in*)addr)->sin_family;
-	int v6 = fam == AF_INET6;
-
-
-
-	if(v6){
-		struct sockaddr_in6* old_addr6 = (struct sockaddr_in6*)addr;
-		struct sockaddr_in6* new_addr6 = NULL;
-		if(NULL == (new_addr6 = (struct sockaddr_in6*)malloc(sizeof(struct sockaddr_in6)))){
-			PDEBUG("error malloc\n");
-			return;
-		}
-
-		new_addr6->sin6_family = old_addr6->sin6_family;
-		new_addr6->sin6_port = old_addr6->sin6_port;
-		memcpy(new_addr6->sin6_addr.s6_addr, old_addr6->sin6_addr.s6_addr, 16);
-
-		chain->connected_peer_addr = (struct sockaddr*)new_addr6;
-		chain->connected_peer_addr_len = sizeof(struct sockaddr_in6);
-
-	} else{
-		struct sockaddr_in* old_addr = (struct sockaddr_in*)addr;
-		struct sockaddr_in* new_addr = NULL;
-		if(NULL == (new_addr = (struct sockaddr_in*)malloc(sizeof(struct sockaddr_in)))){
-			PDEBUG("error malloc\n"); 
-			return;
-		}
-
-		new_addr->sin_family = old_addr->sin_family;
-		new_addr->sin_port = old_addr->sin_port;
-		new_addr->sin_addr.s_addr = old_addr->sin_addr.s_addr;
-
-		chain->connected_peer_addr = (struct sockaddr*)new_addr;
-		chain->connected_peer_addr_len = sizeof(struct sockaddr_in);
+	if(!chain || !addr || addrlen == 0 || addrlen > sizeof(struct sockaddr_storage))
+		return;
+	struct sockaddr *copy = malloc(addrlen);
+	if(!copy){
+		PDEBUG("error malloc\n");
+		return;
 	}
+	memcpy(copy, addr, addrlen);
+	free(chain->connected_peer_addr);
+	chain->connected_peer_addr = copy;
+	chain->connected_peer_addr_len = addrlen;
 }
 
 

@@ -219,6 +219,17 @@ proxychains looks for config file in following order:
 
 ** usually /etc/proxychains.conf
 
+If no configuration file is found, proxychains builds a single strict-chain
+proxy from the system proxy environment variables, in this order:
+SOCKS_PROXY, ALL_PROXY, HTTPS_PROXY, HTTP_PROXY (lowercase variants are also
+accepted). The URL scheme selects the proxy type (socks5://, socks4://,
+http://); a bare host:port is treated as SOCKS5. The proxy host must be a
+numeric IP address.
+
+By default the proxy environment variables are removed from the launched
+program so it cannot bypass proxychains through its own proxy support. Use
+`proxy_env on` in a configuration file to keep them.
+
 Usage Example:
 
 	$ proxychains telnet targethost.com
