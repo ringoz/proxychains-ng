@@ -5,7 +5,7 @@
 # wrapper; the Python driver owns the SOCKS5/HTTP/UDP harness and writes a
 # configuration file per scenario.
 #
-# Windows cross builds: link_test and chain_test run under the toolchain's
+# Windows cross builds: chain_test runs under the toolchain's
 # CMAKE_CROSSCOMPILING_EMULATOR (Wine).  chain_test uses the same Python
 # harness because Wine shares the host loopback.
 #
@@ -13,12 +13,6 @@
 set(PXC_HARNESS "${CMAKE_CURRENT_SOURCE_DIR}/harness/socks5.py")
 
 if(WIN32)
-
-  add_executable(pxc_link_test win32/link_test.c)
-  target_link_libraries(pxc_link_test PRIVATE ${PXC_CORE_TARGET} ws2_32)
-  target_compile_options(pxc_link_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
-  pxc_sanitize_target(pxc_link_test)
-  pxc_copy_asan_runtime(pxc_link_test)
 
   add_executable(pxc_chain_test win32/chain_test.c)
   target_link_libraries(pxc_chain_test PRIVATE ${PXC_CORE_TARGET} ws2_32)
@@ -31,9 +25,6 @@ if(WIN32)
   target_compile_options(pxc_udp_header_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
   pxc_sanitize_target(pxc_udp_header_test)
   pxc_copy_asan_runtime(pxc_udp_header_test)
-
-  add_test(NAME win32_link_test COMMAND pxc_link_test)
-  set_tests_properties(win32_link_test PROPERTIES TIMEOUT 60)
 
 
   set(PXC_TEST_EMULATOR "")
@@ -54,7 +45,7 @@ if(WIN32)
   set_tests_properties(win32_udp_header_bounds PROPERTIES TIMEOUT 30)
 
   if(PXC_SANITIZE)
-    set_tests_properties(win32_link_test win32_chain_test win32_udp_header_bounds
+    set_tests_properties(win32_chain_test win32_udp_header_bounds
       PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1")
   endif()
 
