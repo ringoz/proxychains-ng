@@ -45,11 +45,6 @@ static connect_wsa_t g_true_connect;
 static wsa_connect_t g_true_wsa_connect;
 static createprocessw_t g_true_createprocessw;
 
-static void init_event_name(wchar_t *buf, size_t cap, DWORD pid) {
-	_snwprintf(buf, cap, L"Local\\pxc-init-%lu", (unsigned long)pid);
-	buf[cap - 1] = 0;
-}
-
 static int is_v4inv6(const struct in6_addr *a) {
 	return !memcmp(a->s6_addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
 }
@@ -231,8 +226,6 @@ static BOOL WINAPI hook_createprocessw(LPCWSTR app, LPWSTR cmd,
 	BOOL already_suspended = (flags & CREATE_SUSPENDED) != 0;
 	BOOL self_wow = FALSE, child_wow = FALSE;
 	wchar_t dll[32768];
-	wchar_t event_name[64];
-	HANDLE ready = NULL;
 	char error[256];
 
 	if(!pxc_hooks_active() || pxc_tls_bypass() || !pi || !g_self)
@@ -251,26 +244,17 @@ static BOOL WINAPI hook_createprocessw(LPCWSTR app, LPWSTR cmd,
 	}
 
 	if(GetModuleFileNameW(g_self, dll, sizeof(dll) / sizeof(dll[0])) == 0) {
+		proxychains_write_log(LOG_PREFIX "cannot locate the hook DLL for child injection\n");
 		if(!already_suspended)
 			ResumeThread(pi->hThread);
 		return TRUE;
 	}
 
-	init_event_name(event_name, sizeof(event_name) / sizeof(event_name[0]),
-	                pi->dwProcessId);
-	ready = CreateEventW(NULL, TRUE, FALSE, event_name);
-
-	if(pxc_inject_dll(pi->hProcess, dll, error, sizeof(error)) != 0) {
+	if(pxc_inject_and_wait(pi->hProcess, pi->dwProcessId, dll,
+	                       error, sizeof(error)) != 0) {
 		proxychains_write_log(LOG_PREFIX "child injection failed: %s\n", error);
 		TerminateProcess(pi->hProcess, 1);
-		if(ready)
-			CloseHandle(ready);
 		return FALSE;
-	}
-
-	if(ready) {
-		WaitForSingleObject(ready, 15000);
-		CloseHandle(ready);
 	}
 	if(!already_suspended)
 		ResumeThread(pi->hThread);
@@ -359,7 +343,7 @@ void pxc_hook_start(HMODULE module) {
 	g_init_done = CreateEventW(NULL, TRUE, FALSE, NULL);
 	g_tls_index = TlsAlloc();
 
-	init_event_name(name, sizeof(name) / sizeof(name[0]), GetCurrentProcessId());
+	pxc_init_event_name(name, sizeof(name) / sizeof(name[0]), GetCurrentProcessId());
 	g_launcher_event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
 
 	thread = CreateThread(NULL, 0, init_thread, NULL, 0, NULL);

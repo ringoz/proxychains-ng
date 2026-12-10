@@ -145,9 +145,10 @@ size_t rdns_get_host_for_ip(ip_type4 ip, char* readbuf) {
 	lock_init();
 	EnterCriticalSection(&g_lock);
 	if(index < g_count) {
+		/* socks5_addr.dom.name is 255 bytes including the terminator. */
 		len = strlen(g_names[index]);
-		if(len > 255)
-			len = 255;
+		if(len > 254)
+			len = 254;
 		memcpy(readbuf, g_names[index], len);
 		readbuf[len] = 0;
 	}

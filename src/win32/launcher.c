@@ -28,11 +28,6 @@ static void usage(const wchar_t *argv0) {
 	         argv0);
 }
 
-static void init_event_name(wchar_t *buf, size_t cap, DWORD pid) {
-	_snwprintf(buf, cap, L"Local\\pxc-init-%lu", (unsigned long)pid);
-	buf[cap - 1] = 0;
-}
-
 static int hook_dll_path(wchar_t *buf, size_t cap) {
 	DWORD n = GetModuleFileNameW(NULL, buf, (DWORD)cap);
 	wchar_t *slash;
@@ -125,11 +120,9 @@ int main(void) {
 	const char *found = NULL;
 	char error[256];
 	wchar_t dll_path[32768];
-	wchar_t event_name[64];
 	wchar_t *cmdline = NULL;
 	STARTUPINFOW si;
 	PROCESS_INFORMATION pi;
-	HANDLE ready = NULL;
 	BOOL self_wow64 = FALSE, target_wow64 = FALSE;
 
 	if(!argv)
@@ -246,20 +239,14 @@ int main(void) {
 		SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 	}
 
-	init_event_name(event_name, sizeof(event_name) / sizeof(event_name[0]),
-	                pi.dwProcessId);
-	ready = CreateEventW(NULL, TRUE, FALSE, event_name);
-
-	if(pxc_inject_dll(pi.hProcess, dll_path, error, sizeof(error)) != 0) {
+	/* Do not let the target run before the hook layer has installed its
+	 * hooks and parsed the configuration. */
+	if(pxc_inject_and_wait(pi.hProcess, pi.dwProcessId, dll_path,
+	                       error, sizeof(error)) != 0) {
 		fprintf(stderr, "proxychains: %s\n", error);
 		TerminateProcess(pi.hProcess, 1);
 		goto cleanup;
 	}
-
-	/* Do not let the target run before the hook layer has installed its
-	 * hooks and parsed the configuration. */
-	if(ready)
-		WaitForSingleObject(ready, 15000);
 
 	if(ResumeThread(pi.hThread) == (DWORD)-1) {
 		fprintf(stderr, "proxychains: ResumeThread failed (error %lu)\n",
@@ -276,8 +263,6 @@ int main(void) {
 	}
 
 cleanup:
-	if(ready)
-		CloseHandle(ready);
 	if(pi.hThread)
 		CloseHandle(pi.hThread);
 	if(pi.hProcess)

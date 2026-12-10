@@ -210,9 +210,13 @@ static int udp_recv_one(SOCKET s, char *buf, int len, int flags,
 		int rc;
 		size_t out_len;
 
+		/* The socket may have been closed (and the chain freed) while we
+		 * were blocked in recvfrom; look it up again under the lock. */
 		EnterCriticalSection(&g_udp_lock);
-		rc = unsocksify_udp_packet(tmp, (size_t)n, *chain,
-		                           &src_ip, &src_port, &udp_data);
+		chain = get_relay_chain(g_relay_chains, s);
+		rc = chain ? unsocksify_udp_packet(tmp, (size_t)n, *chain,
+		                                   &src_ip, &src_port, &udp_data)
+		           : -1;
 		LeaveCriticalSection(&g_udp_lock);
 
 		if(rc == SUCCESS) {
@@ -230,7 +234,7 @@ static int udp_recv_one(SOCKET s, char *buf, int len, int flags,
 		if(out_len > (size_t)len)
 			out_len = (size_t)len;
 		memcpy(buf, tmp, out_len);
-		if(from && fromlen && fromlen) {
+		if(from && fromlen) {
 			int copy = src_len < *fromlen ? src_len : *fromlen;
 			memcpy(from, &src, copy);
 			*fromlen = copy;
@@ -296,8 +300,12 @@ static int WSAAPI hook_send(SOCKET s, const char *buf, int len, int flags) {
 		return g_true_send(s, buf, len, flags);
 
 	rc = udp_send_one(s, buf, len, flags, (struct sockaddr *)&peer, peer_len, 1, &sent);
-	if(rc == 1)
-		return g_true_send(s, buf, len, flags);
+	if(rc == 1) {
+		/* A chain exists, so the socket is connected to the relay; sending
+		 * the raw payload would not reach the real peer. */
+		WSASetLastError(WSAECONNREFUSED);
+		return SOCKET_ERROR;
+	}
 	if(rc < 0)
 		return SOCKET_ERROR;
 	return (int)sent;
@@ -458,7 +466,8 @@ static int WSAAPI hook_getpeername(SOCKET s, struct sockaddr *addr, int *addrlen
 	udp_relay_chain *chain;
 	int stored = 0;
 
-	if(!pxc_hooks_active() || pxc_tls_bypass() || socket_type(s) != SOCK_DGRAM)
+	if(!pxc_hooks_active() || pxc_tls_bypass() || !addr || !addrlen ||
+	   socket_type(s) != SOCK_DGRAM)
 		return g_true_getpeername(s, addr, addrlen);
 
 	EnterCriticalSection(&g_udp_lock);
@@ -525,8 +534,16 @@ int pxc_udp_connect(SOCKET s, const struct sockaddr *addr, int len) {
 	pxc_tls_set(1);
 	rc = true_connect(s, (struct sockaddr *)&relay, relay_len);
 	pxc_tls_set(0);
-	if(rc != 0)
+	if(rc != 0) {
+		EnterCriticalSection(&g_udp_lock);
+		chain = get_relay_chain(g_relay_chains, s);
+		if(chain) {
+			free_relay_chain_contents(chain);
+			del_relay_chain(&g_relay_chains, chain);
+		}
+		LeaveCriticalSection(&g_udp_lock);
 		return -1;
+	}
 	return 0;
 }
 
