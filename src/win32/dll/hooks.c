@@ -13,6 +13,8 @@
 #include "common.h"
 
 #include "MinHook.h"
+#include "hook_util.h"
+#include "dns_hooks.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -196,7 +198,7 @@ static int WSAAPI hook_wsa_connect(SOCKET s, const struct sockaddr *addr, int le
 	return pxc_handle_connect(s, addr, len, 1);
 }
 
-static int install_hook(HMODULE module, const char *name, void *detour, void **original) {
+int pxc_install_hook(HMODULE module, const char *name, void *detour, void **original) {
 	void *target = (void *)GetProcAddress(module, name);
 	if(!target)
 		return -1;
@@ -218,17 +220,21 @@ static DWORD WINAPI init_thread(LPVOID unused) {
 		if(quiet && *quiet == '1')
 			proxychains_quiet_mode = 1;
 
+		if(proxychains_unset_proxy_env && clear_proxy_env())
+			proxychains_write_log(LOG_PREFIX "proxy environment variables cleared\n");
+
 		proxychains_write_log(LOG_PREFIX "DLL init: proxychains-ng %s\n",
 		                      proxychains_get_version());
 
 		if(MH_Initialize() == MH_OK) {
 			ws2 = GetModuleHandleW(L"ws2_32.dll");
 			if(ws2) {
-				if(install_hook(ws2, "connect", (void *)hook_connect,
+				if(pxc_install_hook(ws2, "connect", (void *)hook_connect,
 				                (void **)&g_true_connect) != 0)
 					proxychains_write_log(LOG_PREFIX "could not hook connect()\n");
-				install_hook(ws2, "WSAConnect", (void *)hook_wsa_connect,
+				pxc_install_hook(ws2, "WSAConnect", (void *)hook_wsa_connect,
 				             (void **)&g_true_wsa_connect);
+				pxc_dns_install_hooks(ws2);
 			}
 			if(g_true_connect)
 				true_connect = g_true_connect;

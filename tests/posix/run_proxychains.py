@@ -60,10 +60,11 @@ class Context:
             command.extend(client_args)
         return run_command(command, timeout, env=env)
 
-    def run_tcp(self, config, port, path, expected, use_env=False):
+    def run_tcp(self, config, port, path, expected, use_env=False,
+                host="127.0.0.1"):
         return self.run_wrapped(
             config, self.args.tcp_client,
-            ["127.0.0.1", str(port), path, expected],
+            [host, str(port), path, expected],
             self.args.timeout, use_env=use_env)
 
     def expect_log(self, contains=(), absent=(), at_least=()):
@@ -133,6 +134,19 @@ def scenario_tcp_two_hop(ctx, directory):
         "socks_connect 127.0.0.1 %d" % ctx.socks[1],
         "socks_connect 127.0.0.1 %d" % ctx.http,
         "http_get /two-hop"])
+
+
+def scenario_dns_basic(ctx, directory):
+    config = make_config(directory, "dns.conf", "strict_chain",
+                         [socks5(ctx.socks[0])], extra="proxy_dns")
+    result = ctx.run_tcp(config, ctx.http, "/dns", "PXC-HTTP-OK /dns",
+                         host="pxc-dns.invalid")
+    rc = expect_success(result, "PXC-HTTP-OK /dns", "dns_basic")
+    if rc:
+        return rc
+    return ctx.expect_log(
+        contains=["socks_connect pxc-dns.invalid %d" % ctx.http,
+                  "http_get /dns"])
 
 
 def scenario_localnet_bypass(ctx, directory):
@@ -294,6 +308,7 @@ def scenario_udp_non_socks5(ctx, directory):
 SCENARIOS = {
     "tcp_basic": scenario_tcp_basic,
     "tcp_two_hop": scenario_tcp_two_hop,
+    "dns_basic": scenario_dns_basic,
     "localnet_bypass": scenario_localnet_bypass,
     "dnat": scenario_dnat,
     "strict_dead": scenario_strict_dead,
@@ -321,7 +336,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="pxc-test-") as directory:
         log_path = os.path.join(directory, "harness.log")
-        harness = Harness(args.harness, log_file=log_path)
+        harness = Harness(args.harness, log_file=log_path,
+                          extra_args=["--map-domains"])
         try:
             ctx = Context(args, harness.info, log_path)
             return SCENARIOS[args.scenario](ctx, directory)

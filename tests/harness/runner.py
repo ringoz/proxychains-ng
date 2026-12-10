@@ -16,11 +16,13 @@ import threading
 class Harness:
     """Owns one tests/harness/socks5.py child process."""
 
-    def __init__(self, script, timeout=10.0, log_file=None):
+    def __init__(self, script, timeout=10.0, log_file=None, extra_args=None):
         self.script = script
         command = [sys.executable, "-u", script]
         if log_file:
             command.extend(["--log-file", log_file])
+        if extra_args:
+            command.extend(extra_args)
         self.proc = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,

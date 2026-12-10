@@ -44,6 +44,10 @@ if(WIN32)
     target_link_libraries(pxc_inject_client PRIVATE ws2_32)
     target_compile_options(pxc_inject_client PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
+    add_executable(pxc_dns_client win32/dns_client.c)
+    target_link_libraries(pxc_dns_client PRIVATE ws2_32)
+    target_compile_options(pxc_dns_client PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
     add_test(NAME win32_inject_test
       COMMAND "${Python3_EXECUTABLE}"
               "${CMAKE_CURRENT_SOURCE_DIR}/win32/inject_test.py"
@@ -64,6 +68,28 @@ if(WIN32)
               --hops 2
               --timeout 40)
     set_tests_properties(win32_inject_two_hop PROPERTIES TIMEOUT 120)
+
+    add_test(NAME win32_dns_wide
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/win32/dns_test.py"
+              --launcher "$<TARGET_FILE:proxychains4>"
+              --client "$<TARGET_FILE:pxc_dns_client>"
+              --emulator "${PXC_TEST_EMULATOR}"
+              --harness "${PXC_HARNESS}"
+              --mode wide
+              --timeout 40)
+    set_tests_properties(win32_dns_wide PROPERTIES TIMEOUT 120)
+
+    add_test(NAME win32_dns_ansi
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/win32/dns_test.py"
+              --launcher "$<TARGET_FILE:proxychains4>"
+              --client "$<TARGET_FILE:pxc_dns_client>"
+              --emulator "${PXC_TEST_EMULATOR}"
+              --harness "${PXC_HARNESS}"
+              --mode ansi
+              --timeout 40)
+    set_tests_properties(win32_dns_ansi PROPERTIES TIMEOUT 120)
   endif()
 
 else()
@@ -77,6 +103,7 @@ else()
   set(PXC_POSIX_SCENARIOS
     tcp_basic
     tcp_two_hop
+    dns_basic
     localnet_bypass
     dnat
     strict_dead

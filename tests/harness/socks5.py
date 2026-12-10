@@ -55,6 +55,16 @@ def recv_exact(sock, length):
     return data
 
 
+def is_ip_address(host):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+            return True
+        except OSError:
+            pass
+    return False
+
+
 def read_socks5_address(sock, atyp):
     if atyp == 1:
         raw = recv_exact(sock, 4)
@@ -137,6 +147,7 @@ class Socks5Server:
         self.listener.bind((host, 0))
         self.listener.listen(64)
         self.host, self.port = self.listener.getsockname()
+        self.map_domains_to = None
         self.thread = StoppableThread(self._accept_loop)
         self.thread.start()
 
@@ -190,8 +201,11 @@ class Socks5Server:
                 pass
 
     def _connect(self, client, host, port):
+        target = (host, port)
+        if self.map_domains_to and not is_ip_address(host):
+            target = self.map_domains_to
         try:
-            remote = socket.create_connection((host, port), timeout=SOCKET_TIMEOUT)
+            remote = socket.create_connection(target, timeout=SOCKET_TIMEOUT)
         except OSError:
             client.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
             return
@@ -303,6 +317,7 @@ class HttpServer:
         self.listener.bind((host, 0))
         self.listener.listen(64)
         self.host, self.port = self.listener.getsockname()
+        self.map_domains_to = None
         self.thread = StoppableThread(self._accept_loop)
         self.thread.start()
 
@@ -406,6 +421,9 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--log-file", default="",
                         help="append one line per proxied event")
+    parser.add_argument("--map-domains", action="store_true",
+                        help="route CONNECT hostnames to the HTTP target "
+                             "(remote-DNS tests)")
     args = parser.parse_args()
 
     stop = threading.Event()
@@ -420,6 +438,11 @@ def main():
         servers.append(http)
         echo = UdpEchoServer(args.host, stop, log)
         servers.append(echo)
+
+        if args.map_domains:
+            target = (args.host, http.port)
+            socks1.map_domains_to = target
+            socks2.map_domains_to = target
 
         info = {
             "socks_ports": [socks1.port, socks2.port],

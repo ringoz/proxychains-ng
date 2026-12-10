@@ -196,6 +196,11 @@ int main(void) {
 	}
 	get_chain_data(proxychains_pd, &proxychains_proxy_count, &proxychains_ct);
 
+	/* Match the POSIX behaviour: drop proxy environment variables unless
+	 * `proxy_env on` was configured, so the target cannot bypass us. */
+	if(proxychains_unset_proxy_env && clear_proxy_env() && !quiet)
+		fprintf(stderr, LOG_PREFIX "proxy environment variables cleared\n");
+
 	if(hook_dll_path(dll_path, sizeof(dll_path) / sizeof(dll_path[0])) != 0) {
 		fwprintf(stderr, L"proxychains: could not locate proxychains4_hook.dll next to the launcher\n");
 		goto out;
