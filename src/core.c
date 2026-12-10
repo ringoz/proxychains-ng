@@ -1308,6 +1308,64 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 }
 
 
+/* Fill addr/port for UDP ASSOCIATE: the app UDP socket's local port and the
+ * source IP of the TCP control connection (the address the proxy sees).
+ * Bind an unbound UDP socket to an ephemeral port first; the kernel would do
+ * the same on the first send/connect. */
+static int get_udp_associate_addr(int app_sockfd, int tcp_sockfd, ip_type *addr, unsigned short *port){
+	struct sockaddr_storage app, ctl;
+	socklen_t app_len = sizeof(app), ctl_len = sizeof(ctl);
+
+	if(getsockname(app_sockfd, (struct sockaddr*)&app, &app_len) != 0)
+		return -1;
+	if(app.ss_family != AF_INET && app.ss_family != AF_INET6)
+		return -1;
+
+	if((app.ss_family == AF_INET && ((struct sockaddr_in*)&app)->sin_port == 0) ||
+	   (app.ss_family == AF_INET6 && ((struct sockaddr_in6*)&app)->sin6_port == 0)){
+		if(app.ss_family == AF_INET){
+			struct sockaddr_in any = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_ANY)};
+			if(bind(app_sockfd, (struct sockaddr*)&any, sizeof(any)) != 0)
+				return -1;
+		}else{
+			struct sockaddr_in6 any6 = {.sin6_family = AF_INET6};
+			if(bind(app_sockfd, (struct sockaddr*)&any6, sizeof(any6)) != 0)
+				return -1;
+		}
+		app_len = sizeof(app);
+		if(getsockname(app_sockfd, (struct sockaddr*)&app, &app_len) != 0)
+			return -1;
+	}
+
+	if(getsockname(tcp_sockfd, (struct sockaddr*)&ctl, &ctl_len) != 0)
+		return -1;
+
+	/* Use the TCP connection's family/IP: Wine often uses an IPv4-mapped
+	 * IPv6 UDP socket while the control connection to the proxy is IPv4. */
+	if(ctl.ss_family == AF_INET){
+		addr->is_v6 = 0;
+		addr->addr.v4.as_int = ((struct sockaddr_in*)&ctl)->sin_addr.s_addr;
+	}else if(ctl.ss_family == AF_INET6){
+		addr->is_v6 = 1;
+		memcpy(addr->addr.v6, &((struct sockaddr_in6*)&ctl)->sin6_addr, 16);
+	}else{
+		return -1;
+	}
+
+	if(app.ss_family == AF_INET)
+		*port = ((struct sockaddr_in*)&app)->sin_port;
+	else
+		*port = ((struct sockaddr_in6*)&app)->sin6_port;
+	return 0;
+}
+
+static int same_ip(ip_type a, ip_type b){
+	if(a.is_v6 != b.is_v6)
+		return 0;
+	return a.is_v6 ? memcmp(a.addr.v6, b.addr.v6, 16) == 0
+	               : a.addr.v4.as_int == b.addr.v4.as_int;
+}
+
 int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 	PFUNC();
 	// Allocate memory for the new node structure
@@ -1362,8 +1420,19 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 		tmp = tmp->next;
 	}
 
+	ip_type client_addr;
+	unsigned short client_port = 0;
+	/* Advertise our address only when the proxy is on this host: it already
+	 * sees it. For later hops or remote proxies keep 0.0.0.0:0, so the local
+	 * address is not exposed to another host (NAT would also make it wrong). */
+	int have_client_addr = (chain->head->next == NULL) &&
+		(get_udp_associate_addr(chain->sockfd, new_node->tcp_sockfd, &client_addr, &client_port) == 0) &&
+		same_ip(client_addr, new_node->pd.ip);
+	if(!have_client_addr)
+		PDEBUG("could not determine UDP client address; using 0.0.0.0:0\n");
+
 	// Performing UDP_ASSOCIATE handshake in order to fill the new node BND_ADDR and BND_PORT
-	if(SUCCESS != udp_associate(new_node->tcp_sockfd, NULL, 0, &(new_node->bnd_addr), &(new_node->bnd_port), new_node->pd.user, new_node->pd.pass)){
+	if(SUCCESS != udp_associate(new_node->tcp_sockfd, have_client_addr ? &client_addr : NULL, client_port, &(new_node->bnd_addr), &(new_node->bnd_port), new_node->pd.user, new_node->pd.pass)){
 		PDEBUG("udp_associate failed\n");
 		goto err;
 	}
@@ -1420,7 +1489,7 @@ int free_relay_chain_contents(udp_relay_chain* chain){
 	return SUCCESS;
 }
 
-udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, chain_type ct, unsigned int max_chains){
+udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, chain_type ct, unsigned int max_chains, int app_sockfd){
 	
 	PFUNC();
 	// Allocate memory for the new relay chain
@@ -1430,11 +1499,10 @@ udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, cha
 		return NULL;
 	}
 
-	new_chain->sockfd = -1;
+	new_chain->sockfd = app_sockfd;
 	unsigned int alive_count = 0;
 	unsigned int offset = 0;
 	proxy_data *p1;
-
 
 	switch (ct)
 	{

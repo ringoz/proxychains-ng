@@ -1117,13 +1117,12 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
 		if(relay_chain == NULL){
 			// No chain is opened for this socket, open one
 			PDEBUG("opening new chain of relays for %d\n", sock);
-			if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain))){
+			if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sock))){
 				PDEBUG("could not open a chain of relay\n");
 				errno = ECONNREFUSED;
 				MUTEX_UNLOCK(&relay_chains_mutex);
 				return -1;
 			}
-			relay_chain->sockfd = sock;
 			add_relay_chain(&relay_chains, relay_chain);
 			DUMP_RELAY_CHAINS_LIST(relay_chains);
 		}
@@ -1491,13 +1490,12 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	if(relay_chain == NULL){
 		// No chain is opened for this socket, open one
 		PDEBUG("opening new chain of relays for %d\n", sockfd);
-		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain))){
+		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sockfd))){
 			PDEBUG("could not open a chain of relay\n");
 			errno = ECONNREFUSED;
 			MUTEX_UNLOCK(&relay_chains_mutex);
 			return -1;
 		}
-		relay_chain->sockfd = sockfd;
 		add_relay_chain(&relay_chains, relay_chain);
 		DUMP_RELAY_CHAINS_LIST(relay_chains);
 		log_udp_target(sockfd, dest_ip, htons(port));
@@ -1631,13 +1629,12 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	if(relay_chain == NULL){
 		// No chain is opened for this socket, open one
 		PDEBUG("opening new chain of relays for %d\n", sockfd);
-		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain))){
+		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sockfd))){
 			PDEBUG("could not open a chain of relay\n");
 			errno = ECONNREFUSED;
 			MUTEX_UNLOCK(&relay_chains_mutex);
 			return -1;
 		}
-		relay_chain->sockfd = sockfd;
 		add_relay_chain(&relay_chains, relay_chain);
 		DUMP_RELAY_CHAINS_LIST(relay_chains);
 		log_udp_target(sockfd, dest_ip, htons(port));
@@ -1785,13 +1782,12 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 	if(relay_chain == NULL){
 		// No chain is opened for this socket, open one
 		PDEBUG("opening new chain of relays for %d\n", sockfd);
-		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain))){
+		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sockfd))){
 			PDEBUG("could not open a chain of relay\n");
 			errno = ECONNREFUSED;
 			MUTEX_UNLOCK(&relay_chains_mutex);
 			goto freeAndExit;
 		}
-		relay_chain->sockfd = sockfd;
 		add_relay_chain(&relay_chains, relay_chain);
 		DUMP_RELAY_CHAINS_LIST(relay_chains);
 

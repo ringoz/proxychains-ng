@@ -222,7 +222,7 @@ udp_relay_chain* get_relay_chain(udp_relay_chain_list chains_list, int sockfd);
 void del_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* chain);
 void add_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* new_chain);
 int free_relay_chain_contents(udp_relay_chain* chain);
-udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, chain_type ct, unsigned int max_chains);
+udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, chain_type ct, unsigned int max_chains, int app_sockfd);
 size_t get_msg_iov_total_len(struct iovec* iov, size_t iov_len);
 size_t write_buf_to_iov(void* buff, size_t buff_len, struct iovec* iov, size_t iov_len);
 size_t write_iov_to_buf(void* buff, size_t buff_len, struct iovec* iov, size_t iov_len);
