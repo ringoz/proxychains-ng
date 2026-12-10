@@ -16,7 +16,7 @@ ProxyChains-NG ver 4.17 README
   If your program doesn't work with proxychains, consider using an
   iptables based solution instead; this is much more robust.
 
-  Supported Platforms: Linux, BSD, Mac, Haiku.
+  Supported Platforms: Linux, BSD, Mac, Haiku, Windows (TCP, see below).
 
 
 *********** ATTENTION ***********
@@ -92,6 +92,24 @@ ProxyChains-NG ver 4.17 README
   ctest --test-dir build-win64 --output-on-failure
 
   The i686 and aarch64 toolchains live next to the x86_64 one.
+
+  Windows usage (native launcher + hook DLL):
+
+  proxychains4.exe [-q] [-f config] program.exe [arguments...]
+
+  proxychains4.exe locates proxychains4_hook.dll next to itself, starts
+  the target suspended, injects the DLL, waits until the hook layer has
+  parsed the configuration and installed its hooks, then resumes it.
+  Launcher and target must have the same architecture (x86 or x64).
+  Config discovery mirrors the POSIX build, with the Windows locations
+  (%USERPROFILE%\.proxychains, %APPDATA%\Proxychains,
+  %PROGRAMDATA%\Proxychains) tried as well.
+
+  Current Windows limitations: TCP only (the SOCKS5 UDP hook is not
+  wired up yet), no fake-IP remote DNS (proxy addresses in the chain
+  must be numeric; GetAddrInfoW hooking is next), and child processes
+  are not re-hooked yet.  ARM64 builds currently contain the portable
+  chain engine and its tests only; MinHook supports x86/x64.
 
   if you dont install, you can use proxychains from the build directory
   like this: ./build/proxychains4 -f src/proxychains.conf telnet google.com 80

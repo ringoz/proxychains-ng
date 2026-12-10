@@ -305,6 +305,48 @@ if(WIN32)
   target_link_libraries(pxc_core PUBLIC ws2_32)
   add_dependencies(pxc_core pxc_version_header)
 
+  #
+  # MinHook (BSD-2-Clause, vendored in third_party/minhook) provides the
+  # inline hooks used by proxychains4_hook.dll.  It supports x86 and x64
+  # only; ARM64 keeps the portable engine and its tests for now.
+  #
+  set(PXC_WIN_HOOKS_SUPPORTED FALSE)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+    set(PXC_WIN_HOOKS_SUPPORTED TRUE)
+  endif()
+
+  if(PXC_WIN_HOOKS_SUPPORTED)
+    add_library(pxc_minhook STATIC
+      third_party/minhook/src/buffer.c
+      third_party/minhook/src/hook.c
+      third_party/minhook/src/trampoline.c
+      third_party/minhook/src/hde/hde32.c
+      third_party/minhook/src/hde/hde64.c)
+    target_include_directories(pxc_minhook
+      PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include"
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src")
+    target_compile_definitions(pxc_minhook PRIVATE _WIN32_WINNT=0x0601)
+    target_compile_options(pxc_minhook PRIVATE ${PXC_WARN_FLAGS})
+
+    add_library(pxc_hook SHARED
+      src/win32/dll/dllmain.c
+      src/win32/dll/hooks.c)
+    set_target_properties(pxc_hook PROPERTIES
+      OUTPUT_NAME proxychains4_hook
+      PREFIX "")
+    target_link_libraries(pxc_hook PRIVATE pxc_core pxc_minhook ws2_32)
+    target_compile_definitions(pxc_hook PRIVATE _WIN32_WINNT=0x0601)
+    target_compile_options(pxc_hook PRIVATE ${PXC_WARN_FLAGS} -Wextra -Wno-unused-parameter)
+
+    add_executable(proxychains4
+      src/win32/launcher.c
+      src/win32/inject.c)
+    target_link_libraries(proxychains4 PRIVATE pxc_core ws2_32 shell32)
+    target_compile_definitions(proxychains4 PRIVATE _WIN32_WINNT=0x0601)
+    target_compile_options(proxychains4 PRIVATE ${PXC_WARN_FLAGS} -Wextra -Wno-unused-parameter)
+    add_dependencies(proxychains4 pxc_hook)
+  endif()
+
 else()
 
   set(THREADS_PREFER_PTHREAD_FLAG ON)

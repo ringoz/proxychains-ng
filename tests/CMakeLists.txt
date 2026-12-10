@@ -39,6 +39,33 @@ if(WIN32)
             --timeout 30)
   set_tests_properties(win32_chain_test PROPERTIES TIMEOUT 90)
 
+  if(PXC_WIN_HOOKS_SUPPORTED)
+    add_executable(pxc_inject_client win32/inject_client.c)
+    target_link_libraries(pxc_inject_client PRIVATE ws2_32)
+    target_compile_options(pxc_inject_client PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+    add_test(NAME win32_inject_test
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/win32/inject_test.py"
+              --launcher "$<TARGET_FILE:proxychains4>"
+              --client "$<TARGET_FILE:pxc_inject_client>"
+              --emulator "${PXC_TEST_EMULATOR}"
+              --harness "${PXC_HARNESS}"
+              --timeout 40)
+    set_tests_properties(win32_inject_test PROPERTIES TIMEOUT 120)
+
+    add_test(NAME win32_inject_two_hop
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/win32/inject_test.py"
+              --launcher "$<TARGET_FILE:proxychains4>"
+              --client "$<TARGET_FILE:pxc_inject_client>"
+              --emulator "${PXC_TEST_EMULATOR}"
+              --harness "${PXC_HARNESS}"
+              --hops 2
+              --timeout 40)
+    set_tests_properties(win32_inject_two_hop PROPERTIES TIMEOUT 120)
+  endif()
+
 else()
 
   add_executable(pxc_tcp_client posix/tcp_client.c)
