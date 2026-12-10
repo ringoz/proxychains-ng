@@ -41,9 +41,9 @@ ProxyChains-NG ver 4.17 README
 
 *** Building and installing ***
 
-  Requirements: a C compiler, CMake >= 3.16, and libuv (headers and
-  library; pkg-config is used when available).  A recent Python 3 is
-  needed to run the automated tests.
+  Requirements: a C compiler, CMake >= 3.16, and the libuv development
+  headers (the library is not linked; uv_close is resolved with
+  dlsym()).  A recent Python 3 is needed to run the automated tests.
 
   # Out-of-tree build, no config.mak required:
   cmake -S . -B build
@@ -78,8 +78,10 @@ ProxyChains-NG ver 4.17 README
   sudo cmake --install build
 
   This installs proxychains4 and proxychains4-daemon into bindir,
-  libproxychains4 into libdir, proxychains.conf into sysconfdir and the
-  zsh completion into zshcompletiondir.
+  libproxychains4 into libdir and the zsh completion into
+  zshcompletiondir.  The sample proxychains.conf is not installed by
+  default (it would shadow /etc/proxychains.conf); add
+  -DPXC_INSTALL_CONFIG=ON at configure time to install it.
 
   Useful options:
 

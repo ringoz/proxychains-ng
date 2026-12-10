@@ -94,6 +94,8 @@ endfunction()
 #
 option(IGNORE_CVE
   "Ignore CVE-2015-3887 and allow preloading the library from the current directory (insecure)" OFF)
+option(PXC_INSTALL_CONFIG
+  "Install the sample proxychains.conf (off by default, like the old 'make install')" OFF)
 option(PXC_FAT_BINARY
   "macOS: build a fat binary for i386 and x86_64 (legacy --fat-binary)" OFF)
 option(PXC_FAT_BINARY_M1
@@ -340,8 +342,8 @@ int main(void) { return 0; }"
   endif()
 
   #
-  # -Wl,--no-as-needed keeps libdl/libuv in the preload library's DT_NEEDED
-  # list; the old Makefile passed it unconditionally on ELF systems.
+  # -Wl,--no-as-needed keeps libdl in the preload library's DT_NEEDED list;
+  # the old Makefile passed it unconditionally on ELF systems.
   #
   set(CMAKE_REQUIRED_LINK_OPTIONS "-Wl,--no-as-needed")
   check_c_source_compiles("int main(void) { return 0; }"
@@ -444,28 +446,20 @@ else()
   find_package(Threads REQUIRED)
 
   #
-  # libuv is needed for <uv.h> and the uv_close hook.  Prefer pkg-config,
-  # but fall back to a plain header/library search with a clear error.
+  # <uv.h> is needed to compile the optional uv_close hook, but uv_close is
+  # resolved with dlsym(RTLD_NEXT).  Do NOT link libuv: the preload library
+  # has to load in environments that do not ship libuv (e.g. the Steam
+  # Runtime), and the old Makefile did not link it either.
   #
-  find_package(PkgConfig QUIET)
-  if(PkgConfig_FOUND)
-    pkg_check_modules(PXC_LIBUV QUIET IMPORTED_TARGET libuv)
+  find_path(PXC_LIBUV_INCLUDE_DIR uv.h)
+  if(NOT PXC_LIBUV_INCLUDE_DIR)
+    message(FATAL_ERROR
+      "uv.h was not found.  Install the libuv development headers, or set "
+      "PXC_LIBUV_INCLUDE_DIR.")
   endif()
-  if(TARGET PkgConfig::PXC_LIBUV)
-    set(PXC_LIBUV_TARGET PkgConfig::PXC_LIBUV)
-  else()
-    find_path(PXC_LIBUV_INCLUDE_DIR uv.h)
-    find_library(PXC_LIBUV_LIBRARY NAMES uv libuv)
-    if(NOT PXC_LIBUV_INCLUDE_DIR OR NOT PXC_LIBUV_LIBRARY)
-      message(FATAL_ERROR
-        "libuv was not found (uv.h / libuv).  Install libuv and its development "
-        "headers, or set PXC_LIBUV_INCLUDE_DIR and PXC_LIBUV_LIBRARY.")
-    endif()
-    add_library(pxc_libuv INTERFACE)
-    target_include_directories(pxc_libuv INTERFACE "${PXC_LIBUV_INCLUDE_DIR}")
-    target_link_libraries(pxc_libuv INTERFACE "${PXC_LIBUV_LIBRARY}")
-    set(PXC_LIBUV_TARGET pxc_libuv)
-  endif()
+  add_library(pxc_libuv INTERFACE)
+  target_include_directories(pxc_libuv INTERFACE "${PXC_LIBUV_INCLUDE_DIR}")
+  set(PXC_LIBUV_TARGET pxc_libuv)
 
   set(PXC_SHARED_SOURCES
     src/version.c
@@ -538,8 +532,10 @@ else()
   install(TARGETS proxychains4 proxychains4-daemon libproxychains4
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-  install(FILES src/proxychains.conf
-    DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}")
+  if(PXC_INSTALL_CONFIG)
+    install(FILES src/proxychains.conf
+      DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}")
+  endif()
   install(FILES completions/zsh/_proxychains4
     DESTINATION "${PXC_ZSHCOMPLETIONDIR}")
 

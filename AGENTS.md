@@ -87,6 +87,11 @@ launcher.
 - `.gitignore` no longer hides `src/config.c`/`src/config.h`; do not
   reintroduce a broad `config.*` rule.
 - `SUPER_SECURE` is enabled by default; `-DIGNORE_CVE=ON` disables it.
+- The sample config install is opt-in (`-DPXC_INSTALL_CONFIG=ON`); installing
+  it shadows `/etc/proxychains.conf`, so it is off by default.
+- Do not link libuv into `libproxychains4`: `uv_close` is resolved with
+  `dlsym`, and the preload must load in environments without `libuv.so.1`
+  (for example the Steam Runtime).
 - A user-provided Win11 VM is reachable at `ssh elite.local`. If you use it,
   work only in `%TEMP%` directories, never change registry/services/firewall/
   Defender settings, and remove temp dirs and tunnels afterwards.
