@@ -20,6 +20,75 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
 #
+# Pragmatic sanitizer support.
+#
+# POSIX: instruments the chain engine, preload library, tools and test
+# clients.  Windows: instruments pxc_core plus the direct link/chain tests;
+# the injected hook DLL is deliberately left alone because the sanitizer
+# runtime would have to be loaded into every target process.
+#
+set(PXC_SANITIZE "" CACHE STRING
+  "Comma-separated sanitizers: address, address,undefined, undefined or thread (empty = off)")
+set_property(CACHE PXC_SANITIZE PROPERTY STRINGS "" address "address,undefined" undefined thread)
+
+set(PXC_SAN_FLAGS "")
+if(PXC_SANITIZE)
+  if(MSVC)
+    if(NOT PXC_SANITIZE STREQUAL "address")
+      message(FATAL_ERROR "The MSVC build only supports -DPXC_SANITIZE=address")
+    endif()
+    set(PXC_SAN_FLAGS /fsanitize=address)
+  else()
+    set(PXC_SAN_FLAGS -fsanitize=${PXC_SANITIZE} -fno-omit-frame-pointer -g)
+    if(PXC_SANITIZE MATCHES "undefined")
+      list(APPEND PXC_SAN_FLAGS -fno-sanitize-recover=undefined)
+    endif()
+  endif()
+  if(WIN32 AND PXC_SANITIZE MATCHES "thread")
+    message(FATAL_ERROR "ThreadSanitizer is not supported for Windows targets")
+  endif()
+  message(STATUS "Sanitizers: ${PXC_SANITIZE}")
+endif()
+
+function(pxc_sanitize_target target)
+  if(NOT PXC_SAN_FLAGS OR NOT TARGET ${target})
+    return()
+  endif()
+  target_compile_options(${target} PRIVATE ${PXC_SAN_FLAGS})
+  target_link_options(${target} PRIVATE ${PXC_SAN_FLAGS})
+endfunction()
+
+# MinGW ASan builds need the clang runtime and its C++ dependencies next to
+# each test executable.
+function(pxc_copy_asan_runtime target)
+  if(NOT WIN32 OR NOT PXC_SANITIZE MATCHES "address")
+    return()
+  endif()
+  get_filename_component(_cc_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+  get_filename_component(_root "${_cc_dir}" DIRECTORY)
+  get_filename_component(_triple "${CMAKE_C_COMPILER}" NAME_WE)
+  string(REGEX REPLACE "-clang$" "" _triple "${_triple}")
+  set(_rtdir "${_root}/${_triple}/bin")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(_asan_arch x86_64)
+  else()
+    set(_asan_arch i386)
+  endif()
+  foreach(_lib
+      "libclang_rt.asan_dynamic-${_asan_arch}.dll"
+      "libc++.dll"
+      "libunwind.dll"
+      "libwinpthread-1.dll")
+    if(EXISTS "${_rtdir}/${_lib}")
+      add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_rtdir}/${_lib}" "$<TARGET_FILE_DIR:${target}>"
+        VERBATIM)
+    endif()
+  endforeach()
+endfunction()
+
+#
 # User-visible options (names mirror the old configure switches where it
 # makes sense).
 #
@@ -285,7 +354,7 @@ endif()
 #
 if(WIN32)
 
-  add_library(pxc_core STATIC
+  set(PXC_CORE_SOURCES
     src/version.c
     src/core.c
     src/config.c
@@ -296,6 +365,8 @@ if(WIN32)
     src/win32/rdns_win32.c
     src/win32/pxc_io_win32.c)
 
+  add_library(pxc_core STATIC ${PXC_CORE_SOURCES})
+
   target_include_directories(pxc_core PUBLIC
     "${PXC_GENERATED_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -304,6 +375,23 @@ if(WIN32)
   target_compile_options(pxc_core PRIVATE ${PXC_WARN_FLAGS} -Wextra -Wno-unused-parameter)
   target_link_libraries(pxc_core PUBLIC ws2_32)
   add_dependencies(pxc_core pxc_version_header)
+
+  set(PXC_CORE_TARGET pxc_core)
+  if(PXC_SANITIZE)
+    # Separate instrumented engine for the standalone tests; pxc_core stays
+    # clean because it is linked into the injected hook DLL.
+    add_library(pxc_core_san STATIC ${PXC_CORE_SOURCES})
+    target_include_directories(pxc_core_san PUBLIC
+      "${PXC_GENERATED_DIR}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/compat_win32")
+    target_compile_definitions(pxc_core_san PUBLIC _WIN32_WINNT=0x0601)
+    target_compile_options(pxc_core_san PRIVATE ${PXC_WARN_FLAGS} -Wextra -Wno-unused-parameter)
+    target_link_libraries(pxc_core_san PUBLIC ws2_32)
+    add_dependencies(pxc_core_san pxc_version_header)
+    pxc_sanitize_target(pxc_core_san)
+    set(PXC_CORE_TARGET pxc_core_san)
+  endif()
 
   #
   # MinHook (BSD-2-Clause, vendored in third_party/minhook) provides the
@@ -454,6 +542,12 @@ else()
     DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}")
   install(FILES completions/zsh/_proxychains4
     DESTINATION "${PXC_ZSHCOMPLETIONDIR}")
+
+  if(PXC_SANITIZE)
+    foreach(_pxc_san_target proxychains4 proxychains4-daemon libproxychains4)
+      pxc_sanitize_target(${_pxc_san_target})
+    endforeach()
+  endif()
 
 endif()
 

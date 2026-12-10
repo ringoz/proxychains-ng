@@ -15,15 +15,20 @@ set(PXC_HARNESS "${CMAKE_CURRENT_SOURCE_DIR}/harness/socks5.py")
 if(WIN32)
 
   add_executable(pxc_link_test win32/link_test.c)
-  target_link_libraries(pxc_link_test PRIVATE pxc_core ws2_32)
+  target_link_libraries(pxc_link_test PRIVATE ${PXC_CORE_TARGET} ws2_32)
   target_compile_options(pxc_link_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  pxc_sanitize_target(pxc_link_test)
+  pxc_copy_asan_runtime(pxc_link_test)
 
   add_executable(pxc_chain_test win32/chain_test.c)
-  target_link_libraries(pxc_chain_test PRIVATE pxc_core ws2_32)
+  target_link_libraries(pxc_chain_test PRIVATE ${PXC_CORE_TARGET} ws2_32)
   target_compile_options(pxc_chain_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  pxc_sanitize_target(pxc_chain_test)
+  pxc_copy_asan_runtime(pxc_chain_test)
 
   add_test(NAME win32_link_test COMMAND pxc_link_test)
   set_tests_properties(win32_link_test PROPERTIES TIMEOUT 60)
+
 
   set(PXC_TEST_EMULATOR "")
   if(CMAKE_CROSSCOMPILING_EMULATOR)
@@ -38,6 +43,11 @@ if(WIN32)
             --harness "${PXC_HARNESS}"
             --timeout 30)
   set_tests_properties(win32_chain_test PROPERTIES TIMEOUT 90)
+
+  if(PXC_SANITIZE)
+    set_tests_properties(win32_link_test win32_chain_test PROPERTIES
+      ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1")
+  endif()
 
   if(PXC_WIN_HOOKS_SUPPORTED)
     add_executable(pxc_inject_client win32/inject_client.c)
@@ -128,9 +138,11 @@ else()
 
   add_executable(pxc_tcp_client posix/tcp_client.c)
   target_compile_options(pxc_tcp_client PRIVATE -Wall)
+  pxc_sanitize_target(pxc_tcp_client)
 
   add_executable(pxc_udp_client posix/udp_client.c)
   target_compile_options(pxc_udp_client PRIVATE -Wall)
+  pxc_sanitize_target(pxc_udp_client)
 
   set(PXC_POSIX_SCENARIOS
     tcp_basic
@@ -159,6 +171,10 @@ else()
               --harness "${PXC_HARNESS}"
               --timeout 20)
     set_tests_properties(posix_${scenario} PROPERTIES TIMEOUT 90)
+    if(PXC_SANITIZE)
+      set_tests_properties(posix_${scenario} PROPERTIES
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0:abort_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;TSAN_OPTIONS=halt_on_error=1")
+    endif()
   endforeach()
 
 endif()

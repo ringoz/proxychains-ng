@@ -52,6 +52,20 @@ ProxyChains-NG ver 4.17 README
   [optional] run the test suite:
   ctest --test-dir build --output-on-failure
 
+  [optional] sanitizer builds:
+  cmake -S . -B build-asan -DPXC_SANITIZE=address,undefined
+  cmake --build build-asan
+  ctest --test-dir build-asan --output-on-failure
+
+  Use -DPXC_SANITIZE=thread for a POSIX TSan build (ASan and TSan are
+  separate builds).  For the llvm-mingw cross build, address sanitizing
+  instruments pxc_core and the direct link/chain tests; the clang
+  runtime DLLs are copied next to those executables.  The injected hook
+  DLL is intentionally not instrumented because the sanitizer runtime
+  would have to be loaded into every target process.  Preload tests run
+  with detect_leaks=0 and verify_asan_link_order=0, since
+  libproxychains is injected with LD_PRELOAD.
+
   [optional] sudo cmake --install build
 
   Install locations follow the standard GNUInstallDirs variables, so
