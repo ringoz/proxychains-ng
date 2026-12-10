@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--launcher", required=True)
     parser.add_argument("--client", required=True)
     parser.add_argument("--emulator", default="")
+    parser.add_argument("--mode", choices=("sendto", "wsa"), default="sendto")
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
 
@@ -41,9 +42,11 @@ def main():
         command = []
         if args.emulator:
             command.extend(shlex.split(args.emulator))
+        client_mode = "fail" if args.mode == "sendto" else "fail-wsa"
+        expected = "UDP send correctly failed" if args.mode == "sendto" else "WSASendTo correctly failed"
         command.extend([
             args.launcher, "-q", "-f", "proxychains.conf",
-            windows_path(args.client), "fail", "127.0.0.1", "9",
+            windows_path(args.client), client_mode, "127.0.0.1", "9",
         ])
 
         result = run_command(command, args.timeout, cwd=directory)
@@ -53,9 +56,9 @@ def main():
         if result.returncode != 0:
             result.dump("udp-fail")
             return failure("udp failure test exited %d" % result.returncode)
-        if "UDP send correctly failed" not in result.stdout:
+        if expected not in result.stdout:
             result.dump("udp-fail")
-            return failure("sendto did not report an error through a dead proxy")
+            return failure("%s did not report an error through a dead proxy" % args.mode)
         return 0
 
 

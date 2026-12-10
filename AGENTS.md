@@ -59,7 +59,7 @@ launcher.
   real local service (for example `127.0.0.1:1080`); ports must come from the
   harness. Fuzz/config fixtures use RFC 5737/3849 addresses only.
 - POSIX scenarios: `tests/posix/run_proxychains.py` (14 CTest cases).
-  Windows: `tests/win32/*_test.py` (11 CTest cases).
+  Windows: `tests/win32/*_test.py` (15 CTest cases).
 - Run one test with `ctest --test-dir build -R posix_udp_basic
   --output-on-failure`; list with `ctest -N`. Windows tests are named
   `win32_*` and run under Wine.

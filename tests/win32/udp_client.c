@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
 	int i;
 
 	if(argc != 4) {
-		fprintf(stderr, "usage: %s sendto|wsa|connected|reopen|fail host port\n", argv[0]);
+		fprintf(stderr, "usage: %s sendto|wsa|connected|reopen|fail|fail-wsa|stress host port\n", argv[0]);
 		return 2;
 	}
 	mode = argv[1];
@@ -162,6 +162,50 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "sendto unexpectedly succeeded\n");
 		closesocket(s);
 		return 1;
+	} else if(!strcmp(mode, "fail-wsa")) {
+		WSABUF buf;
+		DWORD sent = 0;
+		len = snprintf(payload, sizeof(payload), "proxychains-fail-wsa");
+		buf.buf = payload;
+		buf.len = (ULONG)len;
+		if(WSASendTo(s, &buf, 1, &sent, 0, (const struct sockaddr *)&target,
+		             targetlen, NULL, NULL) == SOCKET_ERROR) {
+			printf("WSASendTo correctly failed\n");
+			closesocket(s);
+			WSACleanup();
+			return 0;
+		}
+		fprintf(stderr, "WSASendTo unexpectedly succeeded\n");
+		closesocket(s);
+		return 1;
+	} else if(!strcmp(mode, "stress")) {
+		DWORD before = 0, after = 0;
+		BOOL counted = GetProcessHandleCount(GetCurrentProcess(), &before);
+		for(i = 0; i < 50; i++) {
+			SOCKET t = socket(AF_INET, SOCK_DGRAM, 0);
+			if(t == INVALID_SOCKET) {
+				fprintf(stderr, "stress socket failed\n");
+				return 1;
+			}
+			set_timeout(t, 5);
+			if(roundtrip_sendto(t, &target, i) != 0) {
+				closesocket(t);
+				return 1;
+			}
+			closesocket(t);
+		}
+		if(counted)
+			counted = GetProcessHandleCount(GetCurrentProcess(), &after);
+		if(counted && after > before + 16) {
+			fprintf(stderr, "handle leak: %lu -> %lu\n",
+			        (unsigned long)before, (unsigned long)after);
+			return 1;
+		}
+		printf("UDP stress ok (handles %lu -> %lu)\n",
+		       (unsigned long)before, (unsigned long)after);
+		closesocket(s);
+		WSACleanup();
+		return 0;
 	} else if(!strcmp(mode, "reopen")) {
 		if(roundtrip_sendto(s, &target, 0) != 0)
 			return 1;
