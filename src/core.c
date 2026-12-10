@@ -565,14 +565,18 @@ static int write_udp_header(socks5_addr dst_addr, unsigned short dst_port , char
 
 	int size = 0;
 	int v6 = dst_addr.atyp == ATYP_V6;
+	int is_dom = dst_addr.atyp == ATYP_DOM;
+	size_t need;
 
-	if(dst_addr.atyp == ATYP_DOM){
+	if(is_dom){
 		size = (int)dst_addr.addr.dom.len;
 	} else {
 		size = v6?16:4;
 	}
 
-	if (buflen <= (size_t)size) {
+	/* reserved(2) + frag(1) + atyp(1) + [dom length(1)] + address + port(2) */
+	need = 4 + (size_t)size + 2 + (is_dom ? 1 : 0);
+	if (buflen < need) {
 		return -1;
 	}
 
@@ -926,6 +930,9 @@ int encapsulate_udp_packet(udp_relay_chain chain, socks5_addr dst_addr, unsigned
 	}
 	offset += hdr;
 
+	if (offset > *buffer_len)
+		return -1;
+
 	*buffer_len = offset;
 
 	return 0;
@@ -979,6 +986,8 @@ int socksify_udp_packet(const void* udp_data, size_t udp_data_len, udp_relay_cha
 
 
 	// Append UDP data in the remaining space of the buffer
+	if(tmp_buffer_len > *buffer_len)
+		return -1;
 	size_t avail = (*buffer_len) - tmp_buffer_len;
 	size_t min = udp_data_len > avail ? avail : udp_data_len;
 	memcpy(buffer + tmp_buffer_len, udp_data, min);

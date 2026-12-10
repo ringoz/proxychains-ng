@@ -26,6 +26,12 @@ if(WIN32)
   pxc_sanitize_target(pxc_chain_test)
   pxc_copy_asan_runtime(pxc_chain_test)
 
+  add_executable(pxc_udp_header_test win32/udp_header_test.c)
+  target_link_libraries(pxc_udp_header_test PRIVATE ${PXC_CORE_TARGET} ws2_32)
+  target_compile_options(pxc_udp_header_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  pxc_sanitize_target(pxc_udp_header_test)
+  pxc_copy_asan_runtime(pxc_udp_header_test)
+
   add_test(NAME win32_link_test COMMAND pxc_link_test)
   set_tests_properties(win32_link_test PROPERTIES TIMEOUT 60)
 
@@ -44,9 +50,12 @@ if(WIN32)
             --timeout 30)
   set_tests_properties(win32_chain_test PROPERTIES TIMEOUT 90)
 
+  add_test(NAME win32_udp_header_bounds COMMAND pxc_udp_header_test)
+  set_tests_properties(win32_udp_header_bounds PROPERTIES TIMEOUT 30)
+
   if(PXC_SANITIZE)
-    set_tests_properties(win32_link_test win32_chain_test PROPERTIES
-      ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1")
+    set_tests_properties(win32_link_test win32_chain_test win32_udp_header_bounds
+      PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1")
   endif()
 
   if(PXC_WIN_HOOKS_SUPPORTED)
