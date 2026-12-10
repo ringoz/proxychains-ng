@@ -1,4 +1,6 @@
+#include "pxc.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <ctype.h>
 #include <string.h>
 #include "common.h"
@@ -16,8 +18,20 @@ struct hostsreader {
 	char* ip, *name;
 };
 
+static const char *hosts_file_path(void) {
+#ifdef _WIN32
+	static char path[MAX_PATH];
+	const char *root = getenv("SystemRoot");
+	if(!root || !*root) root = "C:\\Windows";
+	snprintf(path, sizeof(path), "%s\\System32\\drivers\\etc\\hosts", root);
+	return path;
+#else
+	return "/etc/hosts";
+#endif
+}
+
 int hostsreader_open(struct hostsreader *ctx) {
-	if(!(ctx->f = fopen("/etc/hosts", "r"))) return 0;
+	if(!(ctx->f = fopen(hosts_file_path(), "r"))) return 0;
 	return 1;
 }
 
@@ -78,7 +92,7 @@ ip_type4 hostsreader_get_numeric_ip_for_name(const char* name) {
 	char buf[320];
 	if((hres = hostsreader_get_ip_for_name(name, buf, sizeof buf))) {
 		struct in_addr c;
-		inet_aton(hres, &c);
+		pxc_inet_aton(hres, &c);
 		ip_type4 res;
 		memcpy(res.octet, &c.s_addr, 4);
 		return res;

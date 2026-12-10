@@ -5,6 +5,7 @@
 #include "core.h"
 #include "rdns.h"
 #include "allocator_thread.h"
+#include "hooks.h"
 #include "remotedns.h"
 
 #ifndef HAVE_SOCK_CLOEXEC

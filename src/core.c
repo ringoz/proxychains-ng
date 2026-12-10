@@ -15,6 +15,8 @@
  *                                                                         *
  ***************************************************************************/
 
+#include "pxc.h"
+
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -47,7 +49,7 @@ extern int proxychains_quiet_mode;
 extern unsigned int proxychains_proxy_offset;
 extern unsigned int remote_dns_subnet;
 
-static int poll_retry(struct pollfd *fds, nfds_t nfsd, int timeout) {
+static int poll_retry(struct pollfd *fds, pxc_nfds_t nfsd, int timeout) {
 	int ret;
 	int time_remain = timeout;
 	int time_elapsed = 0;
@@ -59,12 +61,12 @@ static int poll_retry(struct pollfd *fds, nfds_t nfsd, int timeout) {
 
 	do {
 		//printf("Retry %d\n", time_remain);
-		ret = poll(fds, nfsd, time_remain);
+		ret = pxc_poll(fds, nfsd, time_remain);
 		gettimeofday(&tv, NULL);
 		time_elapsed = ((tv.tv_sec - start_time.tv_sec) * 1000 + (tv.tv_usec - start_time.tv_usec) / 1000);
 		//printf("Time elapsed %d\n", time_elapsed);
 		time_remain = timeout - time_elapsed;
-	} while(ret == -1 && errno == EINTR && time_remain > 0);
+	} while(ret == -1 && pxc_sock_errno() == PXC_EINTR && time_remain > 0);
 
 	//if (ret == -1)
 	//printf("Return %d %d %s\n", ret, errno, strerror(errno));
@@ -119,7 +121,7 @@ void proxychains_write_log(char *str, ...) {
 	}
 }
 
-static int write_n_bytes(int fd, char *buff, size_t size) {
+static int write_n_bytes(pxc_socket_t fd, char *buff, size_t size) {
 	int i = 0;
 	size_t wrote = 0;
 	for(;;) {
@@ -132,7 +134,7 @@ static int write_n_bytes(int fd, char *buff, size_t size) {
 	}
 }
 
-static int read_n_bytes(int fd, char *buff, size_t size) {
+static int read_n_bytes(pxc_socket_t fd, char *buff, size_t size) {
 	int ready;
 	size_t i;
 	struct pollfd pfd[1];
@@ -148,24 +150,24 @@ static int read_n_bytes(int fd, char *buff, size_t size) {
 	return (int) size;
 }
 
-static int timed_connect(int sock, const struct sockaddr *addr, socklen_t len) {
+static int timed_connect(pxc_socket_t sock, const struct sockaddr *addr, pxc_socklen_t len) {
 	int ret, value;
-	socklen_t value_len;
+	pxc_socklen_t value_len;
 	struct pollfd pfd[1];
 	PFUNC();
 
 	pfd[0].fd = sock;
 	pfd[0].events = POLLOUT;
-	fcntl(sock, F_SETFL, O_NONBLOCK);
+	pxc_set_nonblocking(sock, 1);
 	ret = true_connect(sock, addr, len);
 	PDEBUG("\nconnect ret=%d\n", ret);
 	
-	if(ret == -1 && errno == EINPROGRESS) {
+	if(ret == -1 && pxc_sock_errno() == PXC_EINPROGRESS) {
 		ret = poll_retry(pfd, 1, tcp_connect_time_out);
 		PDEBUG("\npoll ret=%d\n", ret);
 		if(ret == 1) {
-			value_len = sizeof(socklen_t);
-			getsockopt(sock, SOL_SOCKET, SO_ERROR, &value, &value_len);
+			value_len = sizeof(pxc_socklen_t);
+			getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&value, &value_len);
 			PDEBUG("\nvalue=%d\n", value);
 			if(!value)
 				ret = 0;
@@ -183,14 +185,14 @@ static int timed_connect(int sock, const struct sockaddr *addr, socklen_t len) {
 			ret = -1;
 	}
 
-	fcntl(sock, F_SETFL, !O_NONBLOCK);
+	pxc_set_nonblocking(sock, 0);
 	return ret;
 }
 
 
 #define INVALID_INDEX 0xFFFFFFFFU
 #define BUFF_SIZE 1024  // used to read responses from proxies.
-static int tunnel_to(int sock, ip_type ip, unsigned short port, proxy_type pt, char *user, char *pass) {
+static int tunnel_to(pxc_socket_t sock, ip_type ip, unsigned short port, proxy_type pt, char *user, char *pass) {
 	char *dns_name = NULL;
 	char hostnamebuf[MSG_LEN_MAX];
 	size_t dns_len = 0;
@@ -427,7 +429,7 @@ static int tunnel_to(int sock, ip_type ip, unsigned short port, proxy_type pt, c
 
 /* Given a socket connected to a SOCKS5 proxy server, performs a UDP_ASSOCIATE handshake and returns BND_ADDR and BND_PORT if successfull.
 Pass NULL dst_addr and dst_port to fill those fields with 0 if expected local addr and port for udp sending are unknown (see RFC1928) */
-static int udp_associate(int sock, ip_type* dst_addr, unsigned short dst_port, ip_type* bnd_addr, unsigned short* bnd_port, char* user, char* pass){
+static int udp_associate(pxc_socket_t sock, ip_type* dst_addr, unsigned short dst_port, ip_type* bnd_addr, unsigned short* bnd_port, char* user, char* pass){
 
 	PFUNC();
 
@@ -563,12 +565,12 @@ static int write_udp_header(socks5_addr dst_addr, unsigned short dst_port , char
 	int v6 = dst_addr.atyp == ATYP_V6;
 
 	if(dst_addr.atyp == ATYP_DOM){
-		size = dst_addr.addr.dom.len;
+		size = (int)dst_addr.addr.dom.len;
 	} else {
 		size = v6?16:4;
 	}
 
-	if (buflen <= size) {
+	if (buflen <= (size_t)size) {
 		return -1;
 	}
 
@@ -622,7 +624,7 @@ int read_udp_header(char * buf, size_t buflen, socks5_addr* src_addr, unsigned s
 	case ATYP_DOM:
 		PDEBUG("UDP header with ATYP_DOM addr type\n");
 		src_addr->addr.dom.len = buf[buf_iter++];
-		if(buflen < (5 + 2 + src_addr->addr.dom.len) ) {
+		if(buflen < (size_t)(5 + 2 + src_addr->addr.dom.len) ) {
 			PDEBUG("buffer too short to read the UDP header\n");
 			return -1;
 		}
@@ -652,9 +654,10 @@ int read_udp_header(char * buf, size_t buflen, socks5_addr* src_addr, unsigned s
 	return buf_iter;
 }
 
+#ifndef _WIN32
 size_t get_iov_total_len(struct iovec* iov, size_t iov_len){
 	size_t n = 0;
-	for(int i=0; i<iov_len; i++){
+	for(size_t i=0; i<iov_len; i++){
 		n += iov[i].iov_len;
 	}
 	return n;
@@ -664,7 +667,7 @@ size_t get_iov_total_len(struct iovec* iov, size_t iov_len){
 //Stops when all iov's buffers are full. Returns the number of bytes written 
 size_t write_buf_to_iov(void* buff, size_t buff_len, struct iovec* iov, size_t iov_len){
 	size_t written = 0;
-	int i = 0;
+	size_t i = 0;
 	size_t min = 0;
 	//size_t iov_total_len = get_iov_total_len(iov, iov_len);
 
@@ -681,7 +684,7 @@ size_t write_buf_to_iov(void* buff, size_t buff_len, struct iovec* iov, size_t i
 size_t write_iov_to_buf(void* buff, size_t buff_len, struct iovec* iov, size_t iov_len){
 	
 	size_t written = 0;
-	int i = 0;
+	size_t i = 0;
 	size_t min = 0;
 	//size_t iov_total_len = get_iov_total_len(iov, iov_len);
 
@@ -693,6 +696,7 @@ size_t write_iov_to_buf(void* buff, size_t buff_len, struct iovec* iov, size_t i
 	}
 	return written;
 }
+#endif /* !_WIN32 */
 
 void cast_socks5addr_v4inv6_to_v4(socks5_addr* addr){
 	if( (addr->atyp == ATYP_V6) && !memcmp(addr->addr.v6, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12)){
@@ -851,7 +855,7 @@ int unsocksify_udp_packet(void* in_buffer, size_t in_buffer_len, udp_relay_chain
 		host_string[src_addr.addr.dom.len] = 0x00;
 
 		tmp_ip = rdns_get_ip_for_host(host_string, src_addr.addr.dom.len);
-		if(tmp_ip.as_int == -1){
+		if(tmp_ip.as_int == IPT4_INVALID.as_int){
 			PDEBUG("error getting ip for host\n");
 			return -1;
 		}
@@ -894,39 +898,38 @@ int encapsulate_udp_packet(udp_relay_chain chain, socks5_addr dst_addr, unsigned
 	
 	PFUNC();
 
-	unsigned int written = 0;
-	unsigned int offset = 0;
+	size_t offset = 0;
 	udp_relay_node * tmp = chain.head;
 	
-	while ((tmp->next != NULL) && (written < *buffer_len))
+	while ((tmp->next != NULL) && (offset < *buffer_len))
 	{
 		socks5_addr tmpaddr;
 		tmpaddr.atyp = (tmp->next)->bnd_addr.is_v6?ATYP_V6:ATYP_V4;
 		memcpy(tmpaddr.addr.v6, (tmp->next)->bnd_addr.addr.v6, (tmp->next)->bnd_addr.is_v6?16:4);
 
-		written = write_udp_header(tmpaddr, (tmp->next)->bnd_port, 0, buffer+offset, *buffer_len - offset);
-		if (written == -1){
+		int hdr = write_udp_header(tmpaddr, (tmp->next)->bnd_port, 0, buffer+offset, *buffer_len - offset);
+		if (hdr == -1){
 			PDEBUG("error write_udp_header\n");
 			return -1; 
 		}
-		offset += written;
+		offset += hdr;
 
 		tmp = tmp->next;
 	}
 
-	written = write_udp_header(dst_addr, dst_port, 0, buffer+offset, *buffer_len-offset);
-	if (written == -1){
+	int hdr = write_udp_header(dst_addr, dst_port, 0, buffer+offset, *buffer_len-offset);
+	if (hdr == -1){
 		PDEBUG("error write_udp_header\n");
 		return -1;
 	}
-	offset += written;
+	offset += hdr;
 
 	*buffer_len = offset;
 
 	return 0;
 }
 
-int socksify_udp_packet(void* udp_data, size_t udp_data_len, udp_relay_chain chain, ip_type dst_ip, unsigned short dst_port, void* buffer, size_t* buffer_len){
+int socksify_udp_packet(const void* udp_data, size_t udp_data_len, udp_relay_chain chain, ip_type dst_ip, unsigned short dst_port, void* buffer, size_t* buffer_len){
 	
 	PFUNC();
 	if (chain.head == NULL ){ 
@@ -934,8 +937,6 @@ int socksify_udp_packet(void* udp_data, size_t udp_data_len, udp_relay_chain cha
 		return -1;
 	}
 
-	char *dns_name = NULL;
-	char hostnamebuf[MSG_LEN_MAX];
 	size_t dns_len = 0;
 	socks5_addr dst_addr;
 	// we use ip addresses with 224.* to lookup their dns name in our table, to allow remote DNS resolution
@@ -947,7 +948,6 @@ int socksify_udp_packet(void* udp_data, size_t udp_data_len, udp_relay_chain cha
 		dns_len = rdns_get_host_for_ip(dst_ip.addr.v4, dst_addr.addr.dom.name);
 		PDEBUG("dnslen: %d\n", dns_len);
 		if(!dns_len) return -1;
-		else dns_name = dst_addr.addr.dom.name;
 		dst_addr.addr.dom.len = dns_len & 0xFF;
 		PDEBUG("dnslen in struct: %d\n", dst_addr.addr.dom.len);
 		
@@ -962,7 +962,7 @@ int socksify_udp_packet(void* udp_data, size_t udp_data_len, udp_relay_chain cha
 		}
 	}
 	
-	PDEBUG("host dns %s\n", dns_name ? dns_name : "<NULL>");
+	PDEBUG("host dns %s\n", dst_addr.atyp == ATYP_DOM ? dst_addr.addr.dom.name : "<NULL>");
 
 
 	// Write all the UDP headers into the provided buffer
@@ -995,13 +995,17 @@ int socksify_udp_packet(void* udp_data, size_t udp_data_len, udp_relay_chain cha
 #define RRT "Round Robin chain"
 #define UDPC "UDP_ASSOCIATE tcp socket chain"
 
-static int start_chain(int *fd, proxy_data * pd, char *begin_mark) {
+static int start_chain(pxc_socket_t *fd, proxy_data * pd, char *begin_mark, int reuse) {
 	PFUNC();
 	int v6 = pd->ip.is_v6;
 
-	*fd = socket(v6?PF_INET6:PF_INET, SOCK_STREAM, 0);
-	if(*fd == -1)
+	if(!reuse) {
+		*fd = socket(v6?PF_INET6:PF_INET, SOCK_STREAM, 0);
+		if(!pxc_sock_valid(*fd))
+			goto error;
+	} else if(!pxc_sock_valid(*fd)) {
 		goto error;
+	}
 	
 	char ip_buf[INET6_ADDRSTRLEN];
 	if(!inet_ntop(v6?AF_INET6:AF_INET,pd->ip.addr.v6,ip_buf,sizeof ip_buf))
@@ -1029,9 +1033,9 @@ static int start_chain(int *fd, proxy_data * pd, char *begin_mark) {
 	error1:
 	proxychains_write_log(TP " timeout\n");
 	error:
-	if(*fd != -1) {
+	if(!reuse && pxc_sock_valid(*fd)) {
 		true_close(*fd);
-		*fd = -1;
+		*fd = PXC_INVALID_SOCKET;
 	}
 	return SOCKET_ERROR;
 }
@@ -1090,7 +1094,7 @@ static unsigned int calc_alive(proxy_data * pd, unsigned int proxy_count) {
 }
 
 
-static int chain_step(int *ns, proxy_data * pfrom, proxy_data * pto) {
+static int chain_step(pxc_socket_t *ns, proxy_data * pfrom, proxy_data * pto, int reuse) {
 	int retcode = -1;
 	char *hostname, *errmsg = 0;
 	char hostname_buf[MSG_LEN_MAX];
@@ -1131,17 +1135,18 @@ static int chain_step(int *ns, proxy_data * pfrom, proxy_data * pto) {
 	return retcode;
 err:
 	if(errmsg) proxychains_write_log(errmsg);
-	if(*ns != -1) true_close(*ns);
-	*ns = -1;
+	if(!reuse && pxc_sock_valid(*ns)) true_close(*ns);
+	if(!reuse) *ns = PXC_INVALID_SOCKET;
 	return retcode;
 }
 
-int connect_proxy_chain(int sock, ip_type target_ip,
+static int connect_proxy_chain_impl(pxc_socket_t sock, ip_type target_ip,
 			unsigned short target_port, proxy_data * pd,
-			unsigned int proxy_count, chain_type ct, unsigned int max_chain) {
+			unsigned int proxy_count, chain_type ct, unsigned int max_chain,
+			int reuse) {
 	proxy_data p4;
 	proxy_data *p1, *p2, *p3;
-	int ns = -1;
+	pxc_socket_t ns = reuse ? sock : PXC_INVALID_SOCKET;
 	int rc = -1;
 	unsigned int offset = 0;
 	unsigned int alive_count = 0;
@@ -1164,13 +1169,14 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 			do {
 				if(!(p1 = select_proxy(FIFOLY, pd, proxy_count, &offset)))
 					goto error_more;
-			} while(SUCCESS != start_chain(&ns, p1, DT) && offset < proxy_count);
+			} while(SUCCESS != start_chain(&ns, p1, DT, reuse) && offset < proxy_count);
 			for(;;) {
 				p2 = select_proxy(FIFOLY, pd, proxy_count, &offset);
 				if(!p2)
 					break;
-				if(SUCCESS != chain_step(&ns, p1, p2)) {
+				if(SUCCESS != chain_step(&ns, p1, p2, reuse)) {
 					PDEBUG("GOTO AGAIN 1\n");
+					if(reuse) goto error;
 					goto again;
 				}
 				p1 = p2;
@@ -1178,7 +1184,7 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 			//proxychains_write_log(TP);
 			p3->ip = target_ip;
 			p3->port = target_port;
-			if(SUCCESS != chain_step(&ns, p1, p3))
+			if(SUCCESS != chain_step(&ns, p1, p3, reuse))
 				goto error;
 			break;
 
@@ -1205,8 +1211,8 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 						continue;
 					}
 				}
- 				PDEBUG("2:rr_offset = %d\n", offset);
- 				rc=start_chain(&ns, p1, RRT);
+				PDEBUG("2:rr_offset = %d\n", offset);
+				rc=start_chain(&ns, p1, RRT, reuse);
 			}
 			/* Create rest of chain using RR */
 			for(curr_len = 1; curr_len < max_chain;) {
@@ -1216,8 +1222,9 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 					/* Try from the beginning to where we started */
 					offset = 0;
 					continue;
-				} else if(SUCCESS != chain_step(&ns, p1, p2)) {
+				} else if(SUCCESS != chain_step(&ns, p1, p2, reuse)) {
 					PDEBUG("GOTO AGAIN 1\n");
+					if(reuse) goto error;
 					goto again;
 				} else
 					p1 = p2;
@@ -1228,7 +1235,7 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 			p3->port = target_port;
 			proxychains_proxy_offset = offset+1;
 			PDEBUG("pd_offset = %d, curr_len = %d\n", proxychains_proxy_offset, curr_len);
-			if(SUCCESS != chain_step(&ns, p1, p3))
+			if(SUCCESS != chain_step(&ns, p1, p3, reuse))
 				goto error;
 			break;
 
@@ -1239,14 +1246,14 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 				PDEBUG("select_proxy failed\n");
 				goto error_strict;
 			}
-			if(SUCCESS != start_chain(&ns, p1, ST)) {
+			if(SUCCESS != start_chain(&ns, p1, ST, reuse)) {
 				PDEBUG("start_chain failed\n");
 				goto error_strict;
 			}
 			while(offset < proxy_count) {
 				if(!(p2 = select_proxy(FIFOLY, pd, proxy_count, &offset)))
 					break;
-				if(SUCCESS != chain_step(&ns, p1, p2)) {
+				if(SUCCESS != chain_step(&ns, p1, p2, reuse)) {
 					PDEBUG("chain_step failed\n");
 					goto error_strict;
 				}
@@ -1255,7 +1262,7 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 			//proxychains_write_log(TP);
 			p3->ip = target_ip;
 			p3->port = target_port;
-			if(SUCCESS != chain_step(&ns, p1, p3))
+			if(SUCCESS != chain_step(&ns, p1, p3, reuse))
 				goto error;
 			break;
 
@@ -1267,12 +1274,13 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 			do {
 				if(!(p1 = select_proxy(RANDOMLY, pd, proxy_count, &offset)))
 					goto error_more;
-			} while(SUCCESS != start_chain(&ns, p1, RT) && offset < max_chain);
+			} while(SUCCESS != start_chain(&ns, p1, RT, reuse) && offset < max_chain);
 			while(++curr_len < max_chain) {
 				if(!(p2 = select_proxy(RANDOMLY, pd, proxy_count, &offset)))
 					goto error_more;
-				if(SUCCESS != chain_step(&ns, p1, p2)) {
+				if(SUCCESS != chain_step(&ns, p1, p2, reuse)) {
 					PDEBUG("GOTO AGAIN 2\n");
+					if(reuse) goto error;
 					goto again;
 				}
 				p1 = p2;
@@ -1280,19 +1288,23 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 			//proxychains_write_log(TP);
 			p3->ip = target_ip;
 			p3->port = target_port;
-			if(SUCCESS != chain_step(&ns, p1, p3))
+			if(SUCCESS != chain_step(&ns, p1, p3, reuse))
 				goto error;
 
 	}
 
 	proxychains_write_log(TP " OK\n");
-	dup2(ns, sock);
-	true_close(ns);
+#ifndef _WIN32
+	if(!reuse) {
+		dup2(ns, sock);
+		true_close(ns);
+	}
+#endif
 	return 0;
 	error:
-	if(ns != -1)
+	if(!reuse && pxc_sock_valid(ns))
 		true_close(ns);
-	errno = ECONNREFUSED;	// for nmap ;)
+	pxc_set_sock_errno(PXC_ECONNREFUSED);	// for nmap ;)
 	return -1;
 
 	error_more:
@@ -1301,10 +1313,30 @@ int connect_proxy_chain(int sock, ip_type target_ip,
 	PDEBUG("error\n");
 	
 	release_all(pd, proxy_count);
-	if(ns != -1)
+	if(!reuse && pxc_sock_valid(ns))
 		true_close(ns);
-	errno = ETIMEDOUT;
+	pxc_set_sock_errno(PXC_ETIMEDOUT);
 	return -1;
+}
+
+int connect_proxy_chain(pxc_socket_t sock, ip_type target_ip,
+			unsigned short target_port, proxy_data * pd,
+			unsigned int proxy_count, chain_type ct, unsigned int max_chain) {
+#ifdef _WIN32
+	/* A Win32 socket handle cannot be re-pointed, so always reuse it. */
+	return connect_proxy_chain_impl(sock, target_ip, target_port, pd,
+			proxy_count, ct, max_chain, 1);
+#else
+	return connect_proxy_chain_impl(sock, target_ip, target_port, pd,
+			proxy_count, ct, max_chain, 0);
+#endif
+}
+
+int connect_proxy_chain_on_socket(pxc_socket_t sock, ip_type target_ip,
+			unsigned short target_port, proxy_data * pd,
+			unsigned int proxy_count, chain_type ct, unsigned int max_chain) {
+	return connect_proxy_chain_impl(sock, target_ip, target_port, pd,
+			proxy_count, ct, max_chain, 1);
 }
 
 
@@ -1312,7 +1344,7 @@ int connect_proxy_chain(int sock, ip_type target_ip,
  * source IP of the TCP control connection (the address the proxy sees).
  * Bind an unbound UDP socket to an ephemeral port first; the kernel would do
  * the same on the first send/connect. */
-static int get_udp_associate_addr(int app_sockfd, int tcp_sockfd, ip_type *addr, unsigned short *port){
+static int get_udp_associate_addr(pxc_socket_t app_sockfd, pxc_socket_t tcp_sockfd, ip_type *addr, unsigned short *port){
 	struct sockaddr_storage app, ctl;
 	socklen_t app_len = sizeof(app), ctl_len = sizeof(ctl);
 
@@ -1374,7 +1406,7 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 		PDEBUG("error malloc new node\n");
 		return -1;
 	}
-	new_node->tcp_sockfd = -1;
+	new_node->tcp_sockfd = PXC_INVALID_SOCKET;
 
 	
 	udp_relay_node * tmp = chain->head;
@@ -1405,16 +1437,16 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 	//
 	tmp = chain->head;
 	//    First connect to the chain head
-	if(SUCCESS != start_chain(&(new_node->tcp_sockfd), &(tmp->pd), UDPC)){
+	if(SUCCESS != start_chain(&(new_node->tcp_sockfd), &(tmp->pd), UDPC, 0)){
 		PDEBUG("start_chain failed\n");
-		new_node->tcp_sockfd = -1;
+		new_node->tcp_sockfd = PXC_INVALID_SOCKET;
 		goto err;
 	}
 	//   Connect to the rest of the chain
 	while(tmp->next != NULL){
-		if(SUCCESS != chain_step(&(new_node->tcp_sockfd), &(tmp->pd), &(tmp->next->pd))){
+		if(SUCCESS != chain_step(&(new_node->tcp_sockfd), &(tmp->pd), &(tmp->next->pd), 0)){
 			PDEBUG("chain step failed\n");
-			new_node->tcp_sockfd = -1;
+			new_node->tcp_sockfd = PXC_INVALID_SOCKET;
 			goto err;
 		}
 		tmp = tmp->next;
@@ -1444,7 +1476,7 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 
 	err:
 	// Ensure new node tcp socket is closed
-	if(new_node->tcp_sockfd != -1){
+	if(new_node->tcp_sockfd != PXC_INVALID_SOCKET){
 		true_close(new_node->tcp_sockfd);
 	}
 
@@ -1489,7 +1521,7 @@ int free_relay_chain_contents(udp_relay_chain* chain){
 	return SUCCESS;
 }
 
-udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, chain_type ct, unsigned int max_chains, int app_sockfd){
+udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, chain_type ct, unsigned int max_chains, pxc_socket_t app_sockfd){
 	
 	PFUNC();
 	// Allocate memory for the new relay chain
@@ -1543,14 +1575,14 @@ udp_relay_chain * open_relay_chain(proxy_data *pd, unsigned int proxy_count, cha
 	release_all(pd, proxy_count);
 	free_relay_chain_contents(new_chain);
 	free(new_chain);
-	errno = ETIMEDOUT;
+	pxc_set_sock_errno(PXC_ETIMEDOUT);
 	return NULL;
 }
 
 /* Store a copy of the peer address the client socket was connected to.
  * The previous copy (if any) is released, so repeated calls do not leak. */
-void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, socklen_t addrlen){
-	if(!chain || !addr || addrlen == 0 || addrlen > sizeof(struct sockaddr_storage))
+void set_connected_peer_addr(udp_relay_chain* chain, const struct sockaddr* addr, pxc_socklen_t addrlen){
+	if(!chain || !addr || addrlen == 0 || (size_t)addrlen > sizeof(struct sockaddr_storage))
 		return;
 	struct sockaddr *copy = malloc(addrlen);
 	if(!copy){
@@ -1564,11 +1596,12 @@ void set_connected_peer_addr(udp_relay_chain* chain, struct sockaddr* addr, sock
 }
 
 
-static uint64_t udp_socket_cookie(int fd);
+static uint64_t udp_socket_cookie(pxc_socket_t fd);
 
 /* Return 1 if any UDP socket in this network namespace still has the given
  * inode, 0 if it is gone, and 1 if /proc/net/udp* could not be parsed (be
  * conservative: never free a chain we cannot prove dead). */
+#ifndef _WIN32
 static int udp_inode_alive(uint64_t inode) {
 	const char *files[] = { "/proc/net/udp", "/proc/net/udp6" };
 	int parsed = 0;
@@ -1603,11 +1636,17 @@ static int udp_inode_alive(uint64_t inode) {
 	}
 	return parsed ? 0 : 1;
 }
+#endif /* !_WIN32 */
 
 int free_relay_chain_contents(udp_relay_chain* chain);
 void del_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* chain);
 
-static void reap_dead_relay_chains(udp_relay_chain_list* chains_list) {
+void reap_relay_chains(udp_relay_chain_list* chains_list) {
+#ifdef _WIN32
+	/* Sockets cannot be fstat()ed on Windows, so inode stays 0 and there is
+	 * nothing to reap.  Chains are released on closesocket(). */
+	(void)chains_list;
+#else
 	udp_relay_chain *c = chains_list->head;
 	while (c) {
 		udp_relay_chain *next = c->next;
@@ -1618,18 +1657,21 @@ static void reap_dead_relay_chains(udp_relay_chain_list* chains_list) {
 		}
 		c = next;
 	}
+#endif
 }
 
 void add_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* new_chain){
 
 	new_chain->cookie = udp_socket_cookie(new_chain->sockfd);
 	new_chain->inode = 0;
+#ifndef _WIN32
 	struct stat st;
 	if (fstat(new_chain->sockfd, &st) == 0)
 		new_chain->inode = st.st_ino;
+#endif
 
 	/* Opportunistically reclaim chains whose sockets are gone. */
-	reap_dead_relay_chains(chains_list);
+	reap_relay_chains(chains_list);
 
 	new_chain->next = NULL;
 
@@ -1671,15 +1713,22 @@ void del_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* chain){
 #define SO_COOKIE 57
 #endif
 
-static uint64_t udp_socket_cookie(int fd) {
+static uint64_t udp_socket_cookie(pxc_socket_t fd) {
+#ifdef _WIN32
+	/* Windows has no SO_COOKIE; SOCKET handles are unique per process, so
+	 * the handle itself is a usable key. */
+	(void)fd;
+	return 0;
+#else
 	uint64_t cookie = 0;
-	socklen_t len = sizeof(cookie);
+	pxc_socklen_t len = sizeof(cookie);
 	if (getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &len) < 0)
 		return 0;
 	return cookie;
+#endif
 }
 
-udp_relay_chain* get_relay_chain(udp_relay_chain_list chains_list, int sockfd){
+udp_relay_chain* get_relay_chain(udp_relay_chain_list chains_list, pxc_socket_t sockfd){
 	udp_relay_chain* tmp = chains_list.head;
 	uint64_t cookie = udp_socket_cookie(sockfd);
 	while(tmp != NULL){
@@ -1690,7 +1739,7 @@ udp_relay_chain* get_relay_chain(udp_relay_chain_list chains_list, int sockfd){
 	return tmp;
 }
 
-static pthread_mutex_t servbyname_lock;
+static pxc_mutex_t servbyname_lock;
 void core_initialize(void) {
 	MUTEX_INIT(&servbyname_lock);
 }
@@ -1705,6 +1754,7 @@ static void gethostbyname_data_setstring(struct gethostbyname_data* data, char* 
 }
 
 extern ip_type4 hostsreader_get_numeric_ip_for_name(const char* name);
+#ifndef _WIN32
 struct hostent* proxy_gethostbyname_old(const char *name)
 {
 	static struct hostent hostent_space;
@@ -1800,6 +1850,7 @@ err_dns:
 err:
 	return NULL;
 }
+#endif /* !_WIN32 */
 
 struct hostent *proxy_gethostbyname(const char *name, struct gethostbyname_data* data) {
 	PFUNC();
@@ -1904,7 +1955,7 @@ static int my_inet_aton(const char *node, struct addrinfo_data* space)
 {
 	int ret;
 	((struct sockaddr_in *) &space->sockaddr_space)->sin_family = AF_INET;
-	ret = inet_aton(node, &((struct sockaddr_in *) &space->sockaddr_space)->sin_addr);
+	ret = pxc_inet_aton(node, &((struct sockaddr_in *) &space->sockaddr_space)->sin_addr);
 	if(ret || !looks_like_numeric_ipv6(node)) return ret;
 	ret = inet_pton(AF_INET6, node, &((struct sockaddr_in6 *) &space->sockaddr_space)->sin6_addr);
 	if(ret) ((struct sockaddr_in6 *) &space->sockaddr_space)->sin6_family = AF_INET6;
@@ -1935,9 +1986,13 @@ err_nn:
 			free(space);
 			return EAI_NONAME;
 		}
-		if(proxychains_resolver == DNSLF_FORKEXEC)
+		if(proxychains_resolver == DNSLF_FORKEXEC) {
+#ifndef _WIN32
 			hp = proxy_gethostbyname_old(node);
-		else
+#else
+			hp = NULL;
+#endif
+		} else
 			hp = proxy_gethostbyname(node, &ghdata);
 
 		if(hp)

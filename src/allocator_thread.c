@@ -178,6 +178,7 @@ again:
 	switch(ret) {
 		case -1:
 			if(errno == EINTR) goto again;
+			/* fall through */
 		case  0:
 			return 0;
 		default:
@@ -204,6 +205,7 @@ again:
 	switch(ret) {
 		case -1:
 			if(errno == EINTR) goto again;
+			/* fall through */
 		case  0:
 			return 0;
 		default:

@@ -4,8 +4,13 @@
 # include <stdio.h>
 
 #ifdef DEBUG
-# define PSTDERR(fmt, args...) do { dprintf(2,fmt, ## args); } while(0)
-# define PDEBUG(fmt, args...) PSTDERR("DEBUG:pid[%d]tid[%d]func[%s()]:" fmt, getpid(),gettid(),__FUNCTION__, ## args)
+# ifdef _WIN32
+#  define PSTDERR(fmt, ...) do { fprintf(stderr, fmt, ## __VA_ARGS__); } while(0)
+#  define PDEBUG(fmt, ...) PSTDERR("DEBUG:pid[%d]tid[%d]func[%s()]:" fmt, (int)GetCurrentProcessId(), pxc_gettid(), __FUNCTION__, ## __VA_ARGS__)
+# else
+#  define PSTDERR(fmt, args...) do { dprintf(2,fmt, ## args); } while(0)
+#  define PDEBUG(fmt, args...) PSTDERR("DEBUG:pid[%d]tid[%d]func[%s()]:" fmt, getpid(),gettid(),__FUNCTION__, ## args)
+# endif
 # define DEBUGDECL(args...) args
 # define DUMP_PROXY_CHAIN(A, B) dump_proxy_chain(A, B)
 # define DUMP_BUFFER(data, len) dump_buffer(data, len)

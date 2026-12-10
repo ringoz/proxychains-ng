@@ -47,6 +47,8 @@
 #include "common.h"
 #include "rdns.h"
 #include "mutex.h"
+#include "config.h"
+#include "hooks.h"
 
 #undef 		satosin
 #define     satosin(x)      ((struct sockaddr_in *) &(x))
@@ -54,7 +56,6 @@
 #define     SOCKADDR_2(x)     (satosin(x)->sin_addr)
 #define     SOCKPORT(x)     (satosin(x)->sin_port)
 #define     SOCKFAMILY(x)     (satosin(x)->sin_family)
-#define     MAX_CHAIN 512
 #define 	RECV_BUFFER_SIZE 65536 //Should be larger than any possible UDP packet
 
 #ifdef IS_SOLARIS
@@ -65,6 +66,7 @@ connect_t true___xnet_connect;
 
 close_t true_close;
 close_range_t true_close_range;
+typedef void (*uv_close_t)(uv_handle_t* , uv_close_cb);
 uv_close_t true_uv_close;
 connect_t true_connect;
 gethostbyname_t true_gethostbyname;
@@ -83,54 +85,9 @@ getpeername_t true_getpeername;
 read_t true_read;
 write_t true_write;
 
-int tcp_read_time_out;
-int tcp_connect_time_out;
-chain_type proxychains_ct;
-proxy_data proxychains_pd[MAX_CHAIN];
-unsigned int proxychains_proxy_count = 0;
-unsigned int proxychains_proxy_offset = 0;
-int proxychains_got_chain_data = 0;
-unsigned int proxychains_max_chain = 1;
-int proxychains_quiet_mode = 0;
-enum dns_lookup_flavor proxychains_resolver = DNSLF_LIBC;
-localaddr_arg localnet_addr[MAX_LOCALNET];
-size_t num_localnet_addr = 0;
-dnat_arg dnats[MAX_DNAT];
-size_t num_dnats = 0;
-unsigned int remote_dns_subnet = 224;
-
 udp_relay_chain_list relay_chains = {NULL, NULL};
-static int udp_port_filter_enabled = 0;
-static unsigned int udp_port_min = 0, udp_port_max = 0;
-/* By default drop environment proxy settings: they make applications bypass
- * the proxychains chain. `proxy_env on` in the config keeps the old behaviour. */
-static int proxychains_unset_proxy_env = 1;
 
-static const char *proxy_env_vars[] = {
-	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY", "FTP_PROXY",
-	"http_proxy", "https_proxy", "all_proxy", "socks_proxy", "ftp_proxy",
-	"NODE_USE_ENV_PROXY",
-	NULL
-};
-
-/* Remove environment proxy settings. Returns non-zero if any were present. */
-static int clear_proxy_env(void) {
-	int found = 0;
-	for(int i = 0; proxy_env_vars[i]; i++) {
-		if(getenv(proxy_env_vars[i])) {
-			found = 1;
-			unsetenv(proxy_env_vars[i]);
-		}
-	}
-	return found;
-}
-
-static int udp_port_is_proxied(unsigned short port) {
-	if (!udp_port_filter_enabled) return 1;
-	return port >= udp_port_min && port <= udp_port_max;
-}
-
-static void log_udp_target(int fd, ip_type ip, unsigned short port) {
+static void log_udp_target(pxc_socket_t fd, ip_type ip, unsigned short port) {
 	static int n = 0;
 	char buf[INET6_ADDRSTRLEN];
 	if (n++ >= 40) return;
@@ -183,8 +140,6 @@ pthread_mutex_t relay_chains_mutex;
 pthread_once_t init_once = PTHREAD_ONCE_INIT;
 
 static int init_l = 0;
-
-static void get_chain_data(proxy_data * pd, unsigned int *proxy_count, chain_type * ct);
 
 static void* load_sym(char* symname, void* proxyfunc, int is_mandatory) {
 	void *funcptr = dlsym(RTLD_NEXT, symname);
@@ -287,536 +242,6 @@ static void gcc_init(void) {
 #endif
 
 
-typedef enum {
-	RS_PT_NONE = 0,
-	RS_PT_SOCKS4,
-	RS_PT_SOCKS5,
-	RS_PT_HTTP
-} rs_proxyType;
-
-/*
-  proxy_from_string() taken from rocksock network I/O library (C) rofl0r
-  valid inputs:
-	socks5://user:password@proxy.domain.com:port
-	socks5://proxy.domain.com:port
-	socks4://proxy.domain.com:port
-	http://user:password@proxy.domain.com:port
-	http://proxy.domain.com:port
-
-	supplying port number is obligatory.
-	user:pass@ part is optional for http and socks5.
-	however, user:pass authentication is currently not implemented for http proxies.
-  return 1 on success, 0 on error.
-*/
-static int proxy_from_string(const char *proxystring,
-	char *type_buf,
-	char* host_buf,
-	int *port_n,
-	char *user_buf,
-	char* pass_buf)
-{
-	const char* p;
-	rs_proxyType proxytype;
-
-	size_t next_token = 6, ul = 0, pl = 0, hl;
-	if(!proxystring[0] || !proxystring[1] || !proxystring[2] || !proxystring[3] || !proxystring[4] || !proxystring[5]) goto inv_string;
-	if(*proxystring == 's') {
-		switch(proxystring[5]) {
-			case '5': proxytype = RS_PT_SOCKS5; break;
-			case '4': proxytype = RS_PT_SOCKS4; break;
-			default: goto inv_string;
-		}
-	} else if(*proxystring == 'h') {
-		proxytype = RS_PT_HTTP;
-		next_token = 4;
-	} else goto inv_string;
-	if(
-	   proxystring[next_token++] != ':' ||
-	   proxystring[next_token++] != '/' ||
-	   proxystring[next_token++] != '/') goto inv_string;
-	const char *at = strrchr(proxystring+next_token, '@');
-	if(at) {
-		if(proxytype == RS_PT_SOCKS4)
-			return 0;
-		p = strchr(proxystring+next_token, ':');
-		if(!p || p >= at) goto inv_string;
-		const char *u = proxystring+next_token;
-		ul = p-u;
-		p++;
-		pl = at-p;
-		if(proxytype == RS_PT_SOCKS5 && (ul > 255 || pl > 255))
-			return 0;
-		memcpy(user_buf, u, ul);
-		user_buf[ul]=0;
-		memcpy(pass_buf, p, pl);
-		pass_buf[pl]=0;
-		next_token += 2+ul+pl;
-	} else {
-		user_buf[0]=0;
-		pass_buf[0]=0;
-	}
-	const char* h = proxystring+next_token;
-	p = strchr(h, ':');
-	if(!p) goto inv_string;
-	hl = p-h;
-	if(hl > 255)
-		return 0;
-	memcpy(host_buf, h, hl);
-	host_buf[hl]=0;
-	*port_n = atoi(p+1);
-	switch(proxytype) {
-		case RS_PT_SOCKS4:
-			strcpy(type_buf, "socks4");
-			break;
-		case RS_PT_SOCKS5:
-			strcpy(type_buf, "socks5");
-			break;
-		case RS_PT_HTTP:
-			strcpy(type_buf, "http");
-			break;
-		default:
-			return 0;
-	}
-	return 1;
-inv_string:
-	return 0;
-}
-
-static const char* bool_str(int bool_val) {
-	if(bool_val) return "true";
-	return "false";
-}
-
-#define STR_STARTSWITH(P, LIT) (!strncmp(P, LIT, sizeof(LIT)-1))
-
-static const char *proxy_env_value(const char *name) {
-	const char *v = getenv(name);
-	return (v && *v) ? v : NULL;
-}
-
-/* Parse scheme://[user:pass@]host:port from a proxy environment variable. */
-static int proxy_from_env_url(const char *name, const char *url, proxy_data *pd) {
-	const char *sep = strstr(url, "://");
-	const char *hostport = sep ? sep + 3 : url;
-	proxy_type pt = SOCKS5_TYPE;
-
-	if(sep) {
-		if(!strncasecmp(url, "socks5", 6)) pt = SOCKS5_TYPE;
-		else if(!strncasecmp(url, "socks4", 6)) pt = SOCKS4_TYPE;
-		else if(!strncasecmp(url, "socks", 5)) pt = SOCKS5_TYPE;
-		else if(!strncasecmp(url, "http", 4)) pt = HTTP_TYPE;
-		else {
-			fprintf(stderr, LOG_PREFIX "%s: unsupported proxy scheme '%.*s'\n", name, (int)(sep - url), url);
-			return -1;
-		}
-	}
-
-	const char *at = strchr(hostport, '@');
-	if(at) hostport = at + 1;
-
-	char host[256];
-	int port = 0;
-	if(*hostport == '[') {
-		const char *end = strchr(hostport, ']');
-		if(!end) return -1;
-		size_t hl = (size_t)(end - hostport - 1);
-		if(hl == 0 || hl >= sizeof(host)) return -1;
-		memcpy(host, hostport + 1, hl);
-		host[hl] = 0;
-		if(end[1] == ':') port = atoi(end + 2);
-	} else {
-		const char *colon = strrchr(hostport, ':');
-		if(!colon) return -1;
-		size_t hl = (size_t)(colon - hostport);
-		if(hl == 0 || hl >= sizeof(host)) return -1;
-		memcpy(host, hostport, hl);
-		host[hl] = 0;
-		port = atoi(colon + 1);
-	}
-	if(port <= 0 || port > 65535) {
-		fprintf(stderr, LOG_PREFIX "%s: missing or invalid port\n", name);
-		return -1;
-	}
-
-	memset(pd, 0, sizeof(*pd));
-	pd->ps = PLAY_STATE;
-	pd->pt = pt;
-	pd->port = htons((unsigned short)port);
-	pd->ip.is_v6 = !!strchr(host, ':');
-	if(inet_pton(pd->ip.is_v6 ? AF_INET6 : AF_INET, host, pd->ip.addr.v6) != 1) {
-		fprintf(stderr, LOG_PREFIX "%s: proxy host must be a numeric IP address: %s\n", name, host);
-		return -1;
-	}
-	char ipbuf[INET6_ADDRSTRLEN] = "?";
-	inet_ntop(pd->ip.is_v6 ? AF_INET6 : AF_INET, pd->ip.addr.v6, ipbuf, sizeof(ipbuf));
-	const char *typestr = pt == SOCKS5_TYPE ? "socks5" : pt == SOCKS4_TYPE ? "socks4" : "http";
-	proxychains_write_log(LOG_PREFIX "using proxy from %s: %s %s:%d\n", name, typestr, ipbuf, port);
-	return 0;
-}
-
-static int chain_from_env(proxy_data *pd, unsigned int *proxy_count, chain_type *ct) {
-	static const char *names[] = {
-		PROXYCHAINS_PROXY_ENV_VAR,
-		"SOCKS_PROXY", "socks_proxy",
-		"ALL_PROXY", "all_proxy",
-		"HTTPS_PROXY", "https_proxy",
-		"HTTP_PROXY", "http_proxy",
-		NULL
-	};
-	for(int i = 0; names[i]; i++) {
-		const char *v = proxy_env_value(names[i]);
-		if(v && proxy_from_env_url(names[i], v, pd) == 0) {
-			/* Keep the resolved proxy for child processes: the public
-			 * proxy variables are removed from the environment below. */
-			setenv(PROXYCHAINS_PROXY_ENV_VAR, v, 1);
-			*proxy_count = 1;
-			*ct = STRICT_TYPE;
-			return 0;
-		}
-	}
-	return -1;
-}
-
-/* Local networks that must not be sent through the proxy when running
- * without a configuration file. */
-static void add_default_localnet(void) {
-	static const struct { const char *addr, *mask; } v4[] = {
-		{"127.0.0.0", "255.0.0.0"},
-		{"10.0.0.0", "255.0.0.0"},
-		{"172.16.0.0", "255.240.0.0"},
-		{"192.168.0.0", "255.255.0.0"},
-	};
-	for(size_t i = 0; i < sizeof(v4)/sizeof(v4[0]) && num_localnet_addr < MAX_LOCALNET; i++) {
-		localaddr_arg *la = &localnet_addr[num_localnet_addr];
-		memset(la, 0, sizeof(*la));
-		la->family = AF_INET;
-		if(inet_pton(AF_INET, v4[i].addr, &la->in_addr) == 1 &&
-		   inet_pton(AF_INET, v4[i].mask, &la->in_mask) == 1)
-			num_localnet_addr++;
-	}
-	if(num_localnet_addr < MAX_LOCALNET) {
-		localaddr_arg *la = &localnet_addr[num_localnet_addr];
-		memset(la, 0, sizeof(*la));
-		la->family = AF_INET6;
-		la->in6_prefix = 128;
-		if(inet_pton(AF_INET6, "::1", &la->in6_addr) == 1)
-			num_localnet_addr++;
-	}
-}
-
-/* get configuration from config file */
-static void get_chain_data(proxy_data * pd, unsigned int *proxy_count, chain_type * ct) {
-	int count = 0, port_n = 0, list = 0;
-	char buf[1024], type[1024], host[1024], user[1024];
-	char *buff, *env, *p;
-	char local_addr_port[64], local_addr[64], local_netmask[32];
-	char dnat_orig_addr_port[32], dnat_new_addr_port[32];
-	char dnat_orig_addr[32], dnat_orig_port[32], dnat_new_addr[32], dnat_new_port[32];
-	char rdnsd_addr[32], rdnsd_port[8];
-	FILE *file = NULL;
-
-	if(proxychains_got_chain_data)
-		return;
-
-	PFUNC();
-
-	//Some defaults
-	tcp_read_time_out = 4 * 1000;
-	tcp_connect_time_out = 10 * 1000;
-	*ct = DYNAMIC_TYPE;
-
-	env = get_config_path(getenv(PROXYCHAINS_CONF_FILE_ENV_VAR), buf, sizeof(buf));
-	if(env == NULL) {
-		if(chain_from_env(pd, proxy_count, ct) != 0) {
-			fprintf(stderr, LOG_PREFIX "no configuration file and no proxy environment variables found\n");
-			exit(1);
-		}
-		add_default_localnet();
-		/* Match the defaults used by the stock configuration: libc DNS
-		 * (proxy_dns disabled) and a more forgiving read timeout. */
-		tcp_read_time_out = 15000;
-		tcp_connect_time_out = 8000;
-		proxychains_got_chain_data = 1;
-		return;
-	}
-	if( ( file = fopen(env, "r") ) == NULL )
-	{
-	        perror("couldnt read configuration file");
-        	exit(1);
-	}
-
-	while(fgets(buf, sizeof(buf), file)) {
-		buff = buf;
-		/* remove leading whitespace */
-		while(isspace(*buff)) buff++;
-		/* remove trailing '\n' */
-		if((p = strrchr(buff, '\n'))) *p = 0;
-		p = buff + strlen(buff)-1;
-		/* remove trailing whitespace */
-		while(p >= buff && isspace(*p)) *(p--) = 0;
-		if(!*buff || *buff == '#') continue; /* skip empty lines and comments */
-		if(1) {
-			/* proxylist has to come last */
-			if(list) {
-				if(count >= MAX_CHAIN)
-					break;
-
-				memset(&pd[count], 0, sizeof(proxy_data));
-
-				pd[count].ps = PLAY_STATE;
-				port_n = 0;
-
-				int ret = sscanf(buff, "%s %s %d %s %s", type, host, &port_n, pd[count].user, pd[count].pass);
-				if(ret < 3 || ret == EOF) {
-					if(!proxy_from_string(buff, type, host, &port_n, pd[count].user, pd[count].pass)) {
-						inv:
-						fprintf(stderr, "error: invalid item in proxylist section: %s", buff);
-						exit(1);
-					}
-				}
-
-				memset(&pd[count].ip, 0, sizeof(pd[count].ip));
-				pd[count].ip.is_v6 = !!strchr(host, ':');
-				pd[count].port = htons((unsigned short) port_n);
-				ip_type* host_ip = &pd[count].ip;
-				if(1 != inet_pton(host_ip->is_v6 ? AF_INET6 : AF_INET, host, host_ip->addr.v6)) {
-					if(*ct == STRICT_TYPE && proxychains_resolver >= DNSLF_RDNS_START && count > 0) {
-						/* we can allow dns hostnames for all but the first proxy in the list if chaintype is strict, as remote lookup can be done */
-						rdns_init(proxychains_resolver);
-						ip_type4 internal_ip = rdns_get_ip_for_host(host, strlen(host));
-						pd[count].ip.is_v6 = 0;
-						host_ip->addr.v4 = internal_ip;
-						if(internal_ip.as_int == IPT4_INVALID.as_int)
-							goto inv_host;
-					} else {
-inv_host:
-						fprintf(stderr, "proxy %s has invalid value or is not numeric\n", host);
-						fprintf(stderr, "non-numeric ips are only allowed under the following circumstances:\n");
-						fprintf(stderr, "chaintype == strict (%s), proxy is not first in list (%s), proxy_dns active (%s)\n\n", bool_str(*ct == STRICT_TYPE), bool_str(count > 0), rdns_resolver_string(proxychains_resolver));
-						exit(1);
-					}
-				}
-
-				if(!strcmp(type, "http")) {
-					pd[count].pt = HTTP_TYPE;
-				} else if(!strcmp(type, "raw")) {
-					pd[count].pt = RAW_TYPE;
-				} else if(!strcmp(type, "socks4")) {
-					pd[count].pt = SOCKS4_TYPE;
-				} else if(!strcmp(type, "socks5")) {
-					pd[count].pt = SOCKS5_TYPE;
-				} else
-					goto inv;
-
-				if(port_n)
-					count++;
-			} else {
-				if(!strcmp(buff, "[ProxyList]")) {
-					list = 1;
-				} else if(!strcmp(buff, "random_chain")) {
-					*ct = RANDOM_TYPE;
-				} else if(!strcmp(buff, "strict_chain")) {
-					*ct = STRICT_TYPE;
-				} else if(!strcmp(buff, "dynamic_chain")) {
-					*ct = DYNAMIC_TYPE;
-				} else if(!strcmp(buff, "round_robin_chain")) {
-					*ct = ROUND_ROBIN_TYPE;
-				} else if(STR_STARTSWITH(buff, "tcp_read_time_out")) {
-					sscanf(buff, "%s %d", user, &tcp_read_time_out);
-				} else if(STR_STARTSWITH(buff, "tcp_connect_time_out")) {
-					sscanf(buff, "%s %d", user, &tcp_connect_time_out);
-				} else if(STR_STARTSWITH(buff, "remote_dns_subnet")) {
-					sscanf(buff, "%s %u", user, &remote_dns_subnet);
-					if(remote_dns_subnet >= 256) {
-						fprintf(stderr,
-							"remote_dns_subnet: invalid value. requires a number between 0 and 255.\n");
-						exit(1);
-					}
-				} else if(STR_STARTSWITH(buff, "localnet")) {
-					char colon, extra, right_bracket[2];
-					unsigned short local_port = 0, local_prefix;
-					int local_family, n, valid;
-					if(sscanf(buff, "%s %53[^/]/%15s%c", user, local_addr_port, local_netmask, &extra) != 3) {
-						fprintf(stderr, "localnet format error");
-						exit(1);
-					}
-					p = strchr(local_addr_port, ':');
-					if(!p || p == strrchr(local_addr_port, ':')) {
-						local_family = AF_INET;
-						n = sscanf(local_addr_port, "%15[^:]%c%5hu%c", local_addr, &colon, &local_port, &extra);
-						valid = n == 1 || (n == 3 && colon == ':');
-					} else if(local_addr_port[0] == '[') {
-						local_family = AF_INET6;
-						n = sscanf(local_addr_port, "[%45[^][]%1[]]%c%5hu%c", local_addr, right_bracket, &colon, &local_port, &extra);
-						valid = n == 2 || (n == 4 && colon == ':');
-					} else {
-						local_family = AF_INET6;
-						valid = sscanf(local_addr_port, "%45[^][]%c", local_addr, &extra) == 1;
-					}
-					if(!valid) {
-						fprintf(stderr, "localnet address or port error\n");
-						exit(1);
-					}
-					if(local_port) {
-						PDEBUG("added localnet: netaddr=%s, port=%u, netmask=%s\n",
-						       local_addr, local_port, local_netmask);
-					} else {
-						PDEBUG("added localnet: netaddr=%s, netmask=%s\n",
-						       local_addr, local_netmask);
-					}
-					if(num_localnet_addr < MAX_LOCALNET) {
-						localnet_addr[num_localnet_addr].family = local_family;
-						localnet_addr[num_localnet_addr].port = local_port;
-						valid = 0;
-						if (local_family == AF_INET) {
-							valid =
-							    inet_pton(local_family, local_addr,
-							              &localnet_addr[num_localnet_addr].in_addr) > 0;
-						} else if(local_family == AF_INET6) {
-							valid =
-							    inet_pton(local_family, local_addr,
-							              &localnet_addr[num_localnet_addr].in6_addr) > 0;
-						}
-						if(!valid) {
-							fprintf(stderr, "localnet address error\n");
-							exit(1);
-						}
-						if(local_family == AF_INET && strchr(local_netmask, '.')) {
-							valid =
-							    inet_pton(local_family, local_netmask,
-							              &localnet_addr[num_localnet_addr].in_mask) > 0;
-						} else {
-							valid = sscanf(local_netmask, "%hu%c", &local_prefix, &extra) == 1;
-							if (valid) {
-								if(local_family == AF_INET && local_prefix <= 32) {
-									localnet_addr[num_localnet_addr].in_mask.s_addr =
-										htonl(0xFFFFFFFFu << (32u - local_prefix));
-								} else if(local_family == AF_INET6 && local_prefix <= 128) {
-									localnet_addr[num_localnet_addr].in6_prefix =
-										local_prefix;
-								} else {
-									valid = 0;
-								}
-							}
-						}
-						if(!valid) {
-							fprintf(stderr, "localnet netmask error\n");
-							exit(1);
-						}
-						++num_localnet_addr;
-					} else {
-						fprintf(stderr, "# of localnet exceed %d.\n", MAX_LOCALNET);
-					}
-				} else if(STR_STARTSWITH(buff, "chain_len")) {
-					char *pc;
-					int len;
-					pc = strchr(buff, '=');
-					if(!pc) {
-						fprintf(stderr, "error: missing equals sign '=' in chain_len directive.\n");
-						exit(1);
-					}
-					len = atoi(++pc);
-					proxychains_max_chain = (len ? len : 1);
-				} else if(!strcmp(buff, "quiet_mode")) {
-					proxychains_quiet_mode = 1;
-				} else if(STR_STARTSWITH(buff, "proxy_env")) {
-					char value[16];
-					if(sscanf(buff, "%*s %15s", value) == 1)
-						proxychains_unset_proxy_env = strcmp(value, "on") != 0;
-				} else if(STR_STARTSWITH(buff, "udp_proxy_ports")) {
-				unsigned int lo = 0, hi = 0;
-				char *args = buff + sizeof("udp_proxy_ports") - 1;
-				while(isspace(*args)) args++;
-				if(sscanf(args, "%u-%u", &lo, &hi) == 2 && lo <= hi && hi <= 65535) {
-					udp_port_filter_enabled = 1;
-					udp_port_min = lo;
-					udp_port_max = hi;
-				}
-			} else if(!strcmp(buff, "proxy_dns_old")) {
-					proxychains_resolver = DNSLF_FORKEXEC;
-				} else if(!strcmp(buff, "proxy_dns")) {
-					proxychains_resolver = DNSLF_RDNS_THREAD;
-				} else if(STR_STARTSWITH(buff, "proxy_dns_daemon")) {
-					struct sockaddr_in rdns_server_buffer;
-
-					if(sscanf(buff, "%s %15[^:]:%5s", user, rdnsd_addr, rdnsd_port) < 3) {
-						fprintf(stderr, "proxy_dns_daemon format error\n");
-						exit(1);
-					}
-					rdns_server_buffer.sin_family = AF_INET;
-					int error = inet_pton(AF_INET, rdnsd_addr, &rdns_server_buffer.sin_addr);
-					if(error <= 0) {
-						fprintf(stderr, "bogus proxy_dns_daemon address\n");
-						exit(1);
-					}
-					rdns_server_buffer.sin_port = htons(atoi(rdnsd_port));
-					proxychains_resolver = DNSLF_RDNS_DAEMON;
-					rdns_set_daemon(&rdns_server_buffer);
-				} else if(STR_STARTSWITH(buff, "dnat")) {
-					if(sscanf(buff, "%s %21[^ ] %21s\n", user, dnat_orig_addr_port, dnat_new_addr_port) < 3) {
-						fprintf(stderr, "dnat format error");
-						exit(1);
-					}
-					/* clean previously used buffer */
-					memset(dnat_orig_port, 0, sizeof(dnat_orig_port) / sizeof(dnat_orig_port[0]));
-					memset(dnat_new_port, 0, sizeof(dnat_new_port) / sizeof(dnat_new_port[0]));
-
-					(void)sscanf(dnat_orig_addr_port, "%15[^:]:%5s", dnat_orig_addr, dnat_orig_port);
-					(void)sscanf(dnat_new_addr_port, "%15[^:]:%5s", dnat_new_addr, dnat_new_port);
-
-					if(num_dnats < MAX_DNAT) {
-						int error;
-						error =
-						    inet_pton(AF_INET, dnat_orig_addr,
-							      &dnats[num_dnats].orig_dst);
-						if(error <= 0) {
-							fprintf(stderr, "dnat original destination address error\n");
-							exit(1);
-						}
-
-						error =
-						    inet_pton(AF_INET, dnat_new_addr,
-							      &dnats[num_dnats].new_dst);
-						if(error <= 0) {
-							fprintf(stderr, "dnat effective destination address error\n");
-							exit(1);
-						}
-
-						if(dnat_orig_port[0]) {
-							dnats[num_dnats].orig_port =
-							    (short) atoi(dnat_orig_port);
-						} else {
-							dnats[num_dnats].orig_port = 0;
-						}
-
-						if(dnat_new_port[0]) {
-							dnats[num_dnats].new_port =
-							    (short) atoi(dnat_new_port);
-						} else {
-							dnats[num_dnats].new_port = 0;
-						}
-
-						PDEBUG("added dnat: orig-dst=%s orig-port=%d new-dst=%s new-port=%d\n", dnat_orig_addr, dnats[num_dnats].orig_port, dnat_new_addr, dnats[num_dnats].new_port);
-						++num_dnats;
-					} else {
-						fprintf(stderr, "# of dnat exceed %d.\n", MAX_DNAT);
-					}
-				}
-			}
-		}
-	}
-#ifndef BROKEN_FCLOSE
-	fclose(file);
-#endif
-	if(!count) {
-		fprintf(stderr, "error: no valid proxy found in config\n");
-		exit(1);
-	}
-	*proxy_count = count;
-	proxychains_got_chain_data = 1;
-	PDEBUG("proxy_dns: %s\n", rdns_resolver_string(proxychains_resolver));
-}
-
 /*******  HOOK FUNCTIONS  *******/
 
 #define EXPAND( args...) args
@@ -827,46 +252,36 @@ inv_host:
 #endif
 
 HOOKFUNC(int, close, int fd) {
+	int ret;
+
 	PFUNC();
 
 	if(!init_l) {
-		if(close_fds_cnt>=(sizeof close_fds/sizeof close_fds[0])) goto err;
+		if(close_fds_cnt >= (sizeof close_fds / sizeof close_fds[0]))
+			goto err;
 		close_fds[close_fds_cnt++] = fd;
 		errno = 0;
 		return 0;
 	}
 
-	/***** UDP STUFF *******/
-	//PDEBUG("checking if a relay chain is opened for fd %d\n", fd);
-	udp_relay_chain* relay_chain = NULL;
-
-	PDEBUG("waiting for mutex\n");
-	MUTEX_LOCK(&relay_chains_mutex);
-	PDEBUG("got mutex\n");
-	relay_chain = get_relay_chain(relay_chains, fd);
-	if(NULL != relay_chain){
-		/* Do not free the relay chain here: Wine dup()s the UDP fd and may
-		 * close one duplicate while the socket is still in use. The chain is
-		 * reclaimed when the process exits. */
-		PDEBUG("fd %d is a dup of chain %x; keeping the relay chain alive\n", fd, relay_chain);
-	}
-
-	/***** END UDP STUFF *******/
-
-	if(proxychains_resolver != DNSLF_RDNS_THREAD){
-		MUTEX_UNLOCK(&relay_chains_mutex);
-		return true_close(fd);
-	}
-
 	/* prevent rude programs (like ssh) from closing our pipes */
-	if(fd != req_pipefd[0]  && fd != req_pipefd[1] &&
-	   fd != resp_pipefd[0] && fd != resp_pipefd[1]) {
-		MUTEX_UNLOCK(&relay_chains_mutex);
-		return true_close(fd);
-	}
+	if(proxychains_resolver == DNSLF_RDNS_THREAD &&
+	   (fd == req_pipefd[0] || fd == req_pipefd[1] ||
+	    fd == resp_pipefd[0] || fd == resp_pipefd[1]))
+		goto err;
+
+	MUTEX_LOCK(&relay_chains_mutex);
+	udp_relay_chain *relay_chain = get_relay_chain(relay_chains, fd);
+	ret = true_close(fd);
+	/* A dup'ed socket shares its relay chain; only reclaim chains whose
+	 * underlying socket is really gone (checked through /proc/net/udp). */
+	if(relay_chain && ret == 0)
+		reap_relay_chains(&relay_chains);
+	MUTEX_UNLOCK(&relay_chains_mutex);
+	return ret;
+
 	err:
 	errno = EBADF;
-	MUTEX_UNLOCK(&relay_chains_mutex);
 	return -1;
 }
 
@@ -952,6 +367,41 @@ static int fill_udp_src_addr(struct sockaddr *dst, socklen_t *dstlen,
 	return 0;
 }
 
+/* Return the relay chain for a socket, opening one if needed.
+ * Must be called with relay_chains_mutex held. */
+static udp_relay_chain *relay_chain_get_or_open(int sockfd) {
+	udp_relay_chain *chain = get_relay_chain(relay_chains, sockfd);
+	if(chain)
+		return chain;
+	PDEBUG("opening new chain of relays for %d\n", sockfd);
+	chain = open_relay_chain(proxychains_pd, proxychains_proxy_count,
+	                         proxychains_ct, proxychains_max_chain, sockfd);
+	if(!chain)
+		return NULL;
+	add_relay_chain(&relay_chains, chain);
+	DUMP_RELAY_CHAINS_LIST(relay_chains);
+	return chain;
+}
+
+/* Copy the first relay's bound address into ss.  Must be called with
+ * relay_chains_mutex held.  Returns the address length. */
+static socklen_t relay_head_addr(const udp_relay_chain *chain,
+                                 struct sockaddr_storage *ss) {
+	memset(ss, 0, sizeof(*ss));
+	if(chain->head->bnd_addr.is_v6) {
+		struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)ss;
+		a6->sin6_family = AF_INET6;
+		a6->sin6_port = chain->head->bnd_port;
+		memcpy(a6->sin6_addr.s6_addr, chain->head->bnd_addr.addr.v6, 16);
+		return sizeof(*a6);
+	}
+	struct sockaddr_in *a4 = (struct sockaddr_in *)ss;
+	a4->sin_family = AF_INET;
+	a4->sin_port = chain->head->bnd_port;
+	a4->sin_addr.s_addr = (in_addr_t)chain->head->bnd_addr.addr.v4.as_int;
+	return sizeof(*a4);
+}
+
 static void intsort(int *a, int n) {
 	int i, j, s;
 	for(i=0; i<n; ++i)
@@ -982,10 +432,13 @@ HOOKFUNC(int, close_range, unsigned first, unsigned last, int flags) {
 		close_range_buffer[i].flags = flags;
 		return errno = 0;
 	}
-	if(proxychains_resolver != DNSLF_RDNS_THREAD) return true_close_range(first, last, flags);
-
 	/* prevent rude programs (like ssh) from closing our pipes */
 	int res = 0, uerrno = 0, i;
+	if(proxychains_resolver != DNSLF_RDNS_THREAD) {
+		res = true_close_range(first, last, flags);
+		uerrno = res == 0 ? 0 : errno;
+		goto reap;
+	}
 	int protected_fds[] = {req_pipefd[0], req_pipefd[1], resp_pipefd[0], resp_pipefd[1]};
 	intsort(protected_fds, 4);
 	/* We are skipping protected_fds while calling true_close_range()
@@ -1012,6 +465,10 @@ HOOKFUNC(int, close_range, unsigned first, unsigned last, int flags) {
 			uerrno = errno;
 		}
 	}
+reap:
+	MUTEX_LOCK(&relay_chains_mutex);
+	reap_relay_chains(&relay_chains);
+	MUTEX_UNLOCK(&relay_chains_mutex);
 	errno = uerrno;
 	return res;
 }
@@ -1109,47 +566,20 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
 		if(!udp_port_is_proxied(_uport))
 			return true_connect(sock, addr, len);
 
-		// Check if a relay chain is already opened for the socket fd, otherwise open it
-		PDEBUG("waiting for mutex\n");
 		MUTEX_LOCK(&relay_chains_mutex);
-		PDEBUG("got mutex\n");
-		udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sock);
-		if(relay_chain == NULL){
-			// No chain is opened for this socket, open one
-			PDEBUG("opening new chain of relays for %d\n", sock);
-			if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sock))){
-				PDEBUG("could not open a chain of relay\n");
-				errno = ECONNREFUSED;
-				MUTEX_UNLOCK(&relay_chains_mutex);
-				return -1;
-			}
-			add_relay_chain(&relay_chains, relay_chain);
-			DUMP_RELAY_CHAINS_LIST(relay_chains);
+		udp_relay_chain *relay_chain = relay_chain_get_or_open(sock);
+		if(relay_chain == NULL) {
+			PDEBUG("could not open a chain of relay\n");
+			errno = ECONNREFUSED;
+			MUTEX_UNLOCK(&relay_chains_mutex);
+			return -1;
 		}
-		
-
-
-		// Store the peer address in the relay chain structure, in order to be able to retrieve it in subsequent calls to send(), sendmsg(), ...
+		/* Remember the real peer so getpeername() keeps reporting it. */
 		set_connected_peer_addr(relay_chain, addr, len);
-
-
-		// Connect the socket to the relay chain's head, so that subsequent calls to poll(), recv(), recvfrom(), ... can return data comming from this peer
-		
-		int v6 = relay_chain->head->bnd_addr.is_v6 == ATYP_V6;
-
-		struct sockaddr_in addr = {
-			.sin_family = AF_INET,
-			.sin_port = relay_chain->head->bnd_port,
-			.sin_addr.s_addr = (in_addr_t) relay_chain->head->bnd_addr.addr.v4.as_int,
-		};
-		struct sockaddr_in6 addr6 = {
-			.sin6_family = AF_INET6,
-			.sin6_port = relay_chain->head->bnd_port,
-		};
-		if(v6) memcpy(&addr6.sin6_addr.s6_addr, relay_chain->head->bnd_addr.addr.v6, 16);
-		
-		MUTEX_UNLOCK(&relay_chains_mutex);	
-		return true_connect(sock, (struct sockaddr *) (v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr)  );
+		struct sockaddr_storage relay;
+		socklen_t relay_len = relay_head_addr(relay_chain, &relay);
+		MUTEX_UNLOCK(&relay_chains_mutex);
+		return true_connect(sock, (struct sockaddr *)&relay, relay_len);
 	}
 
 	/* END UDP STUFF*/
@@ -1468,7 +898,6 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	// Here we have a SOCK_DGRAM socket with an AF_INET or AF_INET6 address
 	ip_type dest_ip;
 	unsigned short port;
-	int v6;
 	int prep = udp_send_prepare(dest_addr, &dest_ip, &port);
 	if(prep != 0) {
 		if(prep < 0)
@@ -1482,50 +911,26 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	PDEBUG("trying to send %lu bytes : ", len);
 	DUMP_BUFFER(buf, len);
 
-	// Check if a chain of UDP relay is already opened for this socket
-	PDEBUG("waiting for mutex\n");
 	MUTEX_LOCK(&relay_chains_mutex);
-	PDEBUG("got mutex\n");
-	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	if(relay_chain == NULL){
-		// No chain is opened for this socket, open one
-		PDEBUG("opening new chain of relays for %d\n", sockfd);
-		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sockfd))){
-			PDEBUG("could not open a chain of relay\n");
-			errno = ECONNREFUSED;
-			MUTEX_UNLOCK(&relay_chains_mutex);
-			return -1;
-		}
-		add_relay_chain(&relay_chains, relay_chain);
-		DUMP_RELAY_CHAINS_LIST(relay_chains);
-		log_udp_target(sockfd, dest_ip, htons(port));
+	udp_relay_chain *relay_chain = relay_chain_get_or_open(sockfd);
+	if(relay_chain == NULL) {
+		PDEBUG("could not open a chain of relay\n");
+		errno = ECONNREFUSED;
+		MUTEX_UNLOCK(&relay_chains_mutex);
+		return -1;
 	}
+	log_udp_target(sockfd, dest_ip, htons(port));
 
 	char send_buffer[65535];
 	size_t send_buffer_len = sizeof(send_buffer);
-
-	int rc;
-	rc = socksify_udp_packet(buf, len, *relay_chain, dest_ip, htons(port), send_buffer, &send_buffer_len);
-	if(rc != SUCCESS){
+	if(socksify_udp_packet(buf, len, *relay_chain, dest_ip, htons(port), send_buffer, &send_buffer_len) != SUCCESS) {
 		PDEBUG("error socksify_udp_packet()\n");
 		MUTEX_UNLOCK(&relay_chains_mutex);
 		return -1;
 	}
 
-	// Send the packet
-
-	v6 = relay_chain->head->bnd_addr.is_v6;
-
-	struct sockaddr_in addr = { 
-		.sin_family = AF_INET,
-		.sin_port = relay_chain->head->bnd_port,
-		.sin_addr.s_addr = (in_addr_t) relay_chain->head->bnd_addr.addr.v4.as_int,
-	};
-	struct sockaddr_in6 addr6 = {
-		.sin6_family = AF_INET6,
-		.sin6_port = relay_chain->head->bnd_port,
-	};
-	if(v6) memcpy(&addr6.sin6_addr.s6_addr, relay_chain->head->bnd_addr.addr.v6, 16);
+	struct sockaddr_storage relay;
+	socklen_t relay_len = relay_head_addr(relay_chain, &relay);
 
 	/* Wine connects UDP sockets in wineserver, so the kernel socket may still
 	 * be connected to the real peer. Redirect it to the relay and remember the
@@ -1535,7 +940,7 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	if (true_getpeername(sockfd, (struct sockaddr *)&_kpeer, &_kpeer_len) == 0 &&
 	    !is_from_chain_head(*relay_chain, (struct sockaddr *)&_kpeer)) {
 		set_connected_peer_addr(relay_chain, (struct sockaddr *)&_kpeer, _kpeer_len);
-		true_connect(sockfd, (struct sockaddr *)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
+		true_connect(sockfd, (struct sockaddr *)&relay, relay_len);
 	}
 
 	//Drop the MSG_DONTROUTE flag if it exists
@@ -1553,8 +958,7 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	}
 	MUTEX_UNLOCK(&relay_chains_mutex);
 
-	ssize_t sent = 0;
-	sent = true_sendto(sockfd, send_buffer, send_buffer_len, flags, (struct sockaddr*)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
+	ssize_t sent = true_sendto(sockfd, send_buffer, send_buffer_len, flags, (struct sockaddr*)&relay, relay_len);
 
 	if(sent == -1){
 		PDEBUG("error true_sendto()\n");
@@ -1609,7 +1013,6 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	
 	ip_type dest_ip;
 	unsigned short port;
-	int v6;
 	int prep = udp_send_prepare((struct sockaddr *)&dest_addr, &dest_ip, &port);
 	if(prep != 0) {
 		if(prep < 0)
@@ -1621,24 +1024,15 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	PDEBUG("port: %d\n", port);
 	PDEBUG("client socket: %d\n", sockfd);
 
-	// Check if a chain of UDP relay is already opened for this socket
-	PDEBUG("waiting for mutex\n");
 	MUTEX_LOCK(&relay_chains_mutex);
-	PDEBUG("got mutex\n");
-	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	if(relay_chain == NULL){
-		// No chain is opened for this socket, open one
-		PDEBUG("opening new chain of relays for %d\n", sockfd);
-		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sockfd))){
-			PDEBUG("could not open a chain of relay\n");
-			errno = ECONNREFUSED;
-			MUTEX_UNLOCK(&relay_chains_mutex);
-			return -1;
-		}
-		add_relay_chain(&relay_chains, relay_chain);
-		DUMP_RELAY_CHAINS_LIST(relay_chains);
-		log_udp_target(sockfd, dest_ip, htons(port));
+	udp_relay_chain *relay_chain = relay_chain_get_or_open(sockfd);
+	if(relay_chain == NULL) {
+		PDEBUG("could not open a chain of relay\n");
+		errno = ECONNREFUSED;
+		MUTEX_UNLOCK(&relay_chains_mutex);
+		return -1;
 	}
+	log_udp_target(sockfd, dest_ip, htons(port));
 
 	// Allocate buffer for header creation
 	char send_buffer[65535]; //TODO maybe we can do better about size ? 
@@ -1673,22 +1067,11 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	tmp_msg.msg_iov = iov;
 	tmp_msg.msg_iovlen = 1;
 	
-	v6 = relay_chain->head->bnd_addr.is_v6 == ATYP_V6;
-	struct sockaddr_in addr = {
-		.sin_family = AF_INET,
-		.sin_port = relay_chain->head->bnd_port,
-		.sin_addr.s_addr = (in_addr_t) relay_chain->head->bnd_addr.addr.v4.as_int,
-	};
-	struct sockaddr_in6 addr6 = {
-		.sin6_family = AF_INET6,
-		.sin6_port = relay_chain->head->bnd_port,
-	};
-	if(v6) memcpy(&addr6.sin6_addr.s6_addr, relay_chain->head->bnd_addr.addr.v6, 16);
+	struct sockaddr_storage relay;
+	socklen_t relay_len = relay_head_addr(relay_chain, &relay);
 
-	
-
-	tmp_msg.msg_name = (struct sockaddr*)(v6?(void*)&addr6:(void*)&addr);
-	tmp_msg.msg_namelen = v6?sizeof(addr6):sizeof(addr) ;
+	tmp_msg.msg_name = (struct sockaddr*)&relay;
+	tmp_msg.msg_namelen = relay_len;
 
 	/* Wine connects UDP sockets in wineserver, so the kernel socket may still
 	 * be connected to the real peer. Redirect it to the relay and remember the
@@ -1698,7 +1081,7 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	if (true_getpeername(sockfd, (struct sockaddr *)&_kpeer, &_kpeer_len) == 0 &&
 	    !is_from_chain_head(*relay_chain, (struct sockaddr *)&_kpeer)) {
 		set_connected_peer_addr(relay_chain, (struct sockaddr *)&_kpeer, _kpeer_len);
-		true_connect(sockfd, (struct sockaddr *)(v6?(void*)&addr6:(void*)&addr), v6?sizeof(addr6):sizeof(addr));
+		true_connect(sockfd, (struct sockaddr *)&relay, relay_len);
 	}
 
 	MUTEX_UNLOCK(&relay_chains_mutex);
@@ -1732,227 +1115,135 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	return (ssize_t)udp_data_len;
 }
 
+static void free_tmp_msgvec(struct mmsghdr *vec, int n) {
+	if(!vec)
+		return;
+	for(int i = 0; i < n; i++) {
+		free(vec[i].msg_hdr.msg_name);
+		free(vec[i].msg_hdr.msg_iov->iov_base);
+		free(vec[i].msg_hdr.msg_iov);
+	}
+	free(vec);
+}
+
 HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flags){
-
 	PFUNC();
-	int nmsg = -1; // The sendmmsg return code (-1 if error, otherwise number of messages sent)
-	int allocated_len = 0; // A counter for dynamic memory allocations, used in freeAndExit section
-	struct mmsghdr* tmp_msgvec = NULL;
 
-	// As the call contains multiple message, we only filter on the first one address type :)
+	if(vlen == 0)
+		return true_sendmmsg(sockfd, msgvec, vlen, flags);
 
+	int nmsg = -1;
+	int allocated_len = 0;
+	struct mmsghdr *tmp_msgvec = NULL;
 	struct sockaddr_storage first_dest_addr;
 	socklen_t first_addrlen = sizeof(first_dest_addr);
+	int socktype = 0;
+	socklen_t optlen = sizeof(socktype);
 
-	if(msgvec[0].msg_hdr.msg_name == NULL){ // try to find a peer addr that could have been set with connect()
-		int rc = 0;
-		rc = getpeername(sockfd, (struct sockaddr*)&first_dest_addr, &first_addrlen);
-		if(rc != SUCCESS){
+	/* All messages are assumed to share the address family of the first. */
+	if(msgvec[0].msg_hdr.msg_name == NULL) {
+		if(getpeername(sockfd, (struct sockaddr *)&first_dest_addr, &first_addrlen) != SUCCESS) {
 			PDEBUG("error in getpeername(): %d\n", errno);
-			goto freeAndExit;
+			return -1;
 		}
 	} else {
-		if(msgvec[0].msg_hdr.msg_namelen > first_addrlen){
+		if(msgvec[0].msg_hdr.msg_namelen > first_addrlen) {
 			PDEBUG("msgvec[0].msg_hdr.msg_namelen too long\n");
-			nmsg = -1;
-			goto freeAndExit;
+			return -1;
 		}
 		first_addrlen = msgvec[0].msg_hdr.msg_namelen;
 		memcpy(&first_dest_addr, msgvec[0].msg_hdr.msg_name, first_addrlen);
 	}
-	
 
-
-	DEBUGDECL(char str[256]);
-	int socktype = 0;
-	socklen_t optlen = 0;
-	optlen = sizeof(socktype);
 	sa_family_t fam = SOCKFAMILY(first_dest_addr);
 	getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen);
-	if(!((fam  == AF_INET || fam == AF_INET6) && socktype == SOCK_DGRAM)){
-		nmsg = true_sendmmsg(sockfd, msgvec, vlen, flags);
-		goto freeAndExit;
-	}
+	if(!((fam == AF_INET || fam == AF_INET6) && socktype == SOCK_DGRAM))
+		return true_sendmmsg(sockfd, msgvec, vlen, flags);
 
-	// Check if a chain of UDP relay is already opened for this socket
-	PDEBUG("waiting for mutex\n");
 	MUTEX_LOCK(&relay_chains_mutex);
-	PDEBUG("got mutex\n");
-	udp_relay_chain* relay_chain = get_relay_chain(relay_chains, sockfd);
-	if(relay_chain == NULL){
-		// No chain is opened for this socket, open one
-		PDEBUG("opening new chain of relays for %d\n", sockfd);
-		if(NULL == (relay_chain = open_relay_chain(proxychains_pd, proxychains_proxy_count, proxychains_ct, proxychains_max_chain, sockfd))){
-			PDEBUG("could not open a chain of relay\n");
-			errno = ECONNREFUSED;
-			MUTEX_UNLOCK(&relay_chains_mutex);
-			goto freeAndExit;
-		}
-		add_relay_chain(&relay_chains, relay_chain);
-		DUMP_RELAY_CHAINS_LIST(relay_chains);
-
+	udp_relay_chain *relay_chain = relay_chain_get_or_open(sockfd);
+	if(relay_chain == NULL) {
+		PDEBUG("could not open a chain of relay\n");
+		errno = ECONNREFUSED;
+		MUTEX_UNLOCK(&relay_chains_mutex);
+		return -1;
 	}
-	
 
-	// Prepare our mmsg
-	if(NULL == (tmp_msgvec = (struct mmsghdr*)calloc(vlen, sizeof(struct mmsghdr)))){
+	tmp_msgvec = calloc(vlen, sizeof(*tmp_msgvec));
+	if(tmp_msgvec == NULL) {
 		PDEBUG("error allocating memory for tmp_mmsghdr\n");
 		MUTEX_UNLOCK(&relay_chains_mutex);
-		goto freeAndExit;
+		return -1;
 	}
 
-
-
-	for(int msg_index=0; msg_index<vlen; msg_index++){ // Go through each individual mmsghdr of msgvec
-
-		// Declare pointers for dynamicly allocated memory
-		char* send_buffer = NULL;
-		struct iovec* iov = NULL;
-		struct sockaddr_in* pAddr = NULL;
-		struct sockaddr_in6* pAddr6 = NULL;
-
-
-
+	for(unsigned int i = 0; i < vlen; i++) {
 		struct sockaddr_storage dest_addr;
+		struct sockaddr_storage *relay = NULL;
+		struct iovec *iov = NULL;
+		char *send_buffer = NULL;
+		char udp_data[65535];
+		size_t udp_data_len = sizeof(udp_data);
+		size_t send_buffer_len = 65535;
 		socklen_t addrlen = sizeof(dest_addr);
-
-		if(msgvec[msg_index].msg_hdr.msg_name == NULL){ // try to find a peer addr that could have been set with connect()
-
-			// WARNING: We assume that if the sendmmsg contains a message with a NULL destination address, then all
-			// messages have a NULL destination address and we use the peer the socket is connected to (with a previous connect() call)
-			// as the destination. Thus, we assume that if we encounter a NULL address here in the code, then msgvec[0].msg_hdr.msg_name == NULL
-			// and the connected peer address was retrieved in the first call to getpeername at the very beginning of the sendmmsg hook.
-			// This allows removing getpeername() calls from this for loop and avoid deadlocks on relay_chains_mutex
-
-
-			// int rc = 0;
-			// rc = getpeername(sockfd, (struct sockaddr*)&dest_addr, &addrlen);
-			// if(rc != SUCCESS){
-			// 	PDEBUG("error in getpeername(): %d\n", errno);
-			// 	goto cleanCurrentLoop;
-			// }
-
-			// We then use first_dest_addr for dest_addr. It should contain the address retrieved with getpeername(), or otherwise (but it should not happen),
-			// the content of msgvec[0].msg_hdr.msg_name
-
-			
-			memcpy(&dest_addr, &first_dest_addr, first_addrlen);
-
-		} else {
-			if(msgvec[msg_index].msg_hdr.msg_namelen > addrlen){
-				PDEBUG("msgvec[%d].msg_hdr.msg_namelen too long\n", msg_index);
-				MUTEX_UNLOCK(&relay_chains_mutex);
-				nmsg = -1;
-				goto freeAndExit;
-			}
-			addrlen = msgvec[msg_index].msg_hdr.msg_namelen;
-			memcpy(&dest_addr, msgvec[msg_index].msg_hdr.msg_name, addrlen);
-		}
-
 		ip_type dest_ip;
 		unsigned short port;
-		int v6;
-		int prep = udp_send_prepare((struct sockaddr *)&dest_addr, &dest_ip, &port);
-		if(prep != 0){
+		int prep;
+
+		if(msgvec[i].msg_hdr.msg_name == NULL) {
+			memcpy(&dest_addr, &first_dest_addr, first_addrlen);
+		} else {
+			if(msgvec[i].msg_hdr.msg_namelen > addrlen) {
+				PDEBUG("msgvec[%u].msg_hdr.msg_namelen too long\n", i);
+				goto clean_fail;
+			}
+			addrlen = msgvec[i].msg_hdr.msg_namelen;
+			memcpy(&dest_addr, msgvec[i].msg_hdr.msg_name, addrlen);
+		}
+
+		prep = udp_send_prepare((struct sockaddr *)&dest_addr, &dest_ip, &port);
+		if(prep != 0) {
 			if(prep < 0)
 				errno = ECONNREFUSED;
-			PDEBUG("message %d/%d is accessing localnet\n", msg_index, vlen);
-			goto cleanCurrentLoop;
+			PDEBUG("message %u/%u is accessing localnet\n", i, vlen);
+			goto clean_fail;
 		}
 
-		PDEBUG("message %d/%d\n", msg_index+1, vlen);
-		PDEBUG("target: %s\n", inet_ntop(dest_ip.is_v6 ? AF_INET6 : AF_INET, dest_ip.is_v6 ? (void*)dest_ip.addr.v6 : (void*)dest_ip.addr.v4.octet, str, sizeof(str)));
-		PDEBUG("port: %d\n", port);
-		PDEBUG("client socket: %d\n", sockfd);
+		send_buffer = malloc(65535);
+		iov = calloc(1, sizeof(*iov));
+		relay = malloc(sizeof(*relay));
+		if(!send_buffer || !iov || !relay)
+			goto clean_fail;
 
-		// Allocate buffer for header creation
-		
-		if(NULL == (send_buffer = (char*)malloc(65535))){
-			PDEBUG("error malloc\n");
-			goto cleanCurrentLoop;
-		}
-		size_t send_buffer_len = 65535;
+		udp_data_len = write_iov_to_buf(udp_data, udp_data_len,
+		                                msgvec[i].msg_hdr.msg_iov,
+		                                msgvec[i].msg_hdr.msg_iovlen);
+		if(socksify_udp_packet(udp_data, udp_data_len, *relay_chain,
+		                       dest_ip, htons(port), send_buffer,
+		                       &send_buffer_len) != SUCCESS)
+			goto clean_fail;
 
-		//Move iovec udp data contained in msg to one buffer
-		char udp_data[65535];
-		size_t udp_data_len = 65535;
-
-		udp_data_len = write_iov_to_buf(udp_data, udp_data_len,msgvec[msg_index].msg_hdr.msg_iov ,msgvec[msg_index].msg_hdr.msg_iovlen);
-
-		// Exec socksify_udp_packet 
-		int rc;
-		rc = socksify_udp_packet(udp_data, udp_data_len, *relay_chain, dest_ip, htons(port),send_buffer, &send_buffer_len);
-		if(rc != SUCCESS){
-			PDEBUG("error socksify_udp_packet()\n");
-			goto cleanCurrentLoop;
-		}
-
-		//prepare our msg
-		
-		if(NULL == (iov = (struct iovec*)calloc(1, sizeof(struct iovec)))){
-			PDEBUG("error calloc\n");
-			goto cleanCurrentLoop;
-		}
 		iov->iov_base = send_buffer;
 		iov->iov_len = send_buffer_len;
 
-
-		
-		tmp_msgvec[msg_index].msg_hdr.msg_control = msgvec[msg_index].msg_hdr.msg_control;
-		tmp_msgvec[msg_index].msg_hdr.msg_controllen = msgvec[msg_index].msg_hdr.msg_controllen;
-		tmp_msgvec[msg_index].msg_hdr.msg_flags = msgvec[msg_index].msg_hdr.msg_flags;
-
-		tmp_msgvec[msg_index].msg_hdr.msg_iov = iov;
-		tmp_msgvec[msg_index].msg_hdr.msg_iovlen = 1;
-		
-		v6 = relay_chain->head->bnd_addr.is_v6 == ATYP_V6;
-
-		if(!v6){
-			
-			if(NULL == (pAddr = (struct sockaddr_in*)malloc(sizeof(struct sockaddr_in)))){
-				PDEBUG("error malloc\n");
-				goto cleanCurrentLoop;
-			}
-			pAddr->sin_family = AF_INET;
-			pAddr->sin_port = relay_chain->head->bnd_port;
-			pAddr->sin_addr.s_addr = (in_addr_t) relay_chain->head->bnd_addr.addr.v4.as_int;
-
-			tmp_msgvec[msg_index].msg_hdr.msg_name = (struct sockaddr*)pAddr;
-			tmp_msgvec[msg_index].msg_hdr.msg_namelen = sizeof(*pAddr) ;
-		} else{
-			
-			if(NULL == (pAddr6 = (struct sockaddr_in6*)malloc(sizeof(struct sockaddr_in6)))){
-				PDEBUG("error malloc\n");
-				goto cleanCurrentLoop;
-			}
-			pAddr6->sin6_family = AF_INET6;
-			pAddr6->sin6_port = relay_chain->head->bnd_port;
-			if(v6) memcpy(pAddr6->sin6_addr.s6_addr, relay_chain->head->bnd_addr.addr.v6, 16);
-
-			tmp_msgvec[msg_index].msg_hdr.msg_name = (struct sockaddr*)pAddr6;
-			tmp_msgvec[msg_index].msg_hdr.msg_namelen = sizeof(*pAddr6);
-		}
-		
-		allocated_len += 1;
+		tmp_msgvec[i].msg_hdr.msg_control = msgvec[i].msg_hdr.msg_control;
+		tmp_msgvec[i].msg_hdr.msg_controllen = msgvec[i].msg_hdr.msg_controllen;
+		tmp_msgvec[i].msg_hdr.msg_flags = msgvec[i].msg_hdr.msg_flags;
+		tmp_msgvec[i].msg_hdr.msg_iov = iov;
+		tmp_msgvec[i].msg_hdr.msg_iovlen = 1;
+		tmp_msgvec[i].msg_hdr.msg_name = (struct sockaddr *)relay;
+		tmp_msgvec[i].msg_hdr.msg_namelen = relay_head_addr(relay_chain, relay);
+		allocated_len++;
 		continue;
 
-	cleanCurrentLoop:
-		if(send_buffer != NULL){
-			free(send_buffer);
-		}
-		if(iov != NULL){
-			free(iov);
-		}
-		if(pAddr != NULL){
-			free(pAddr);
-		}
-		if(pAddr6 != NULL){
-			free(pAddr6);
-		}
+	clean_fail:
+		free(send_buffer);
+		free(iov);
+		free(relay);
 		MUTEX_UNLOCK(&relay_chains_mutex);
+		nmsg = -1;
 		goto freeAndExit;
 	}
-	
+
 	MUTEX_UNLOCK(&relay_chains_mutex);
 
 	//Drop the MSG_DONTROUTE flag if it exists
@@ -1960,42 +1251,28 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 		proxychains_write_log(LOG_PREFIX "dropping MSG_DONTROUTE flag\n");
 		flags ^= MSG_DONTROUTE;
 	}
-	//Return EOPNOTSUPP if flag MSG_MORE is set 
+	//Return EOPNOTSUPP if flag MSG_MORE is set
 	//TODO: implement MSG_MORE logic so that data from multiple sendto calls can be merged into one UDP datagram and sent to the SOCKS
 	if(flags & MSG_MORE){
 		PDEBUG("error, MSG_MORE not yet supported\n");
 		errno = EOPNOTSUPP;
-		nmsg = -1;
 		goto freeAndExit;
 	}
 
 	nmsg = true_sendmmsg(sockfd, tmp_msgvec, vlen, flags);
-
 	if(nmsg == -1){
-		PDEBUG("error true_sendmmsg: %d - %s\n", errno, strerror(errno) );
+		PDEBUG("error true_sendmmsg: %d - %s\n", errno, strerror(errno));
 		goto freeAndExit;
 	}
 
 	// Update msg_len values of msgvec for the nmsg sent messages
-	for(int i=0; i<nmsg; i++){
+	for(int i = 0; i < nmsg; i++)
 		msgvec[i].msg_len = tmp_msgvec[i].msg_len;
-	}
 
 	PDEBUG("Successfully sent %d UDP packets with true_sendmmsg()\n", nmsg);
-	PDEBUG("Successful sendmmsg() hook\n\n");
-	
+
 freeAndExit:
-
-	// Free memory allocated for tmp_msgvec contents
-	for(int i=0; i<allocated_len; i++){
-		free(tmp_msgvec[i].msg_hdr.msg_name);
-		free(tmp_msgvec[i].msg_hdr.msg_iov->iov_base);
-		free(tmp_msgvec[i].msg_hdr.msg_iov);
-	}
-	if(NULL != tmp_msgvec){
-		free(tmp_msgvec);
-	}
-
+	free_tmp_msgvec(tmp_msgvec, allocated_len);
 	return nmsg;
 }
 

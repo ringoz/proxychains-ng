@@ -1,7 +1,11 @@
+#include "pxc.h"
 #include "common.h"
 #include <stdlib.h>
 #include <unistd.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 const char *proxy_type_strmap[] = {
     "http",
@@ -93,12 +97,49 @@ char *get_config_path(char* default_path, char* pbuf, size_t bufsize) {
 		goto have;
 
 	// priority 2; proxychains conf in actual dir
+#ifdef _WIN32
+	if(_getcwd(buf, sizeof(buf))) {
+		snprintf(pbuf, bufsize, "%s\\%s", buf, PROXYCHAINS_CONF_FILE);
+		path = pbuf;
+		if(check_path(path))
+			goto have;
+	}
+#else
 	path = getcwd(buf, sizeof(buf));
 	snprintf(pbuf, bufsize, "%s/%s", path, PROXYCHAINS_CONF_FILE);
 	path = pbuf;
 	if(check_path(path))
 		goto have;
+#endif
 
+#ifdef _WIN32
+	// priority 3: %USERPROFILE%\.proxychains\proxychains.conf
+	path = getenv("USERPROFILE");
+	if(path && *path) {
+		snprintf(pbuf, bufsize, "%s\\.proxychains\\%s", path, PROXYCHAINS_CONF_FILE);
+		path = pbuf;
+		if(check_path(path))
+			goto have;
+	}
+
+	// priority 4: %APPDATA%\Proxychains\proxychains.conf
+	path = getenv("APPDATA");
+	if(path && *path) {
+		snprintf(pbuf, bufsize, "%s\\Proxychains\\%s", path, PROXYCHAINS_CONF_FILE);
+		path = pbuf;
+		if(check_path(path))
+			goto have;
+	}
+
+	// priority 5: %PROGRAMDATA%\Proxychains\proxychains.conf
+	path = getenv("PROGRAMDATA");
+	if(path && *path) {
+		snprintf(pbuf, bufsize, "%s\\Proxychains\\%s", path, PROXYCHAINS_CONF_FILE);
+		path = pbuf;
+		if(check_path(path))
+			goto have;
+	}
+#else
 	// priority 3; $HOME/.proxychains/proxychains.conf
 	path = getenv("HOME");
 	snprintf(pbuf, bufsize, "%s/.proxychains/%s", path, PROXYCHAINS_CONF_FILE);
@@ -122,6 +163,7 @@ char *get_config_path(char* default_path, char* pbuf, size_t bufsize) {
 	path = "/etc/" PROXYCHAINS_CONF_FILE;
 	if(check_path(path))
 		goto have;
+#endif
 
 	/* No config file found. The callers fall back to proxy settings from the
 	 * environment (SOCKS_PROXY/ALL_PROXY/HTTPS_PROXY/HTTP_PROXY). */
