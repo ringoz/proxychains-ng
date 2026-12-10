@@ -52,7 +52,8 @@ int pxc_inject_dll(HANDLE process, const wchar_t *dll_path, char *err, size_t er
 	if(WaitForSingleObject(thread, 15000) != WAIT_OBJECT_0) {
 		snprintf(err, errlen, "LoadLibraryW in the target timed out");
 		CloseHandle(thread);
-		VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+		/* Do not free the remote path here: the remote thread may still be
+		 * reading it.  The callers terminate the target on failure. */
 		return -1;
 	}
 
@@ -69,28 +70,66 @@ int pxc_inject_dll(HANDLE process, const wchar_t *dll_path, char *err, size_t er
 	return 0;
 }
 
-void pxc_init_event_name(wchar_t *buf, size_t cap, DWORD pid) {
-	_snwprintf(buf, cap, L"Local\\pxc-init-%lu", (unsigned long)pid);
+static void make_event_name(wchar_t *buf, size_t cap, DWORD pid,
+                            const wchar_t *kind) {
+	wchar_t token[64] = L"";
+	char narrow[64];
+	DWORD n = GetEnvironmentVariableA(PXC_INIT_TOKEN_ENV, narrow,
+	                                  (DWORD)sizeof(narrow));
+
+	if(n > 0 && n < sizeof(narrow))
+		MultiByteToWideChar(CP_UTF8, 0, narrow, -1, token,
+		                    (int)(sizeof(token) / sizeof(token[0])));
+
+	_snwprintf(buf, cap, L"Local\\pxc-%ls-%lu-%ls", kind,
+	           (unsigned long)pid, token);
 	buf[cap - 1] = 0;
+}
+
+void pxc_init_event_name(wchar_t *buf, size_t cap, DWORD pid) {
+	make_event_name(buf, cap, pid, L"init");
+}
+
+void pxc_init_fail_event_name(wchar_t *buf, size_t cap, DWORD pid) {
+	make_event_name(buf, cap, pid, L"fail");
 }
 
 int pxc_inject_and_wait(HANDLE process, DWORD pid, const wchar_t *dll_path,
                         char *err, size_t errlen) {
-	wchar_t name[64];
-	HANDLE ready;
+	wchar_t ready_name[64], fail_name[64];
+	HANDLE ready, fail, events[2];
+	DWORD wait;
 
-	pxc_init_event_name(name, sizeof(name) / sizeof(name[0]), pid);
-	ready = CreateEventW(NULL, TRUE, FALSE, name);
+	pxc_init_event_name(ready_name, sizeof(ready_name) / sizeof(ready_name[0]), pid);
+	pxc_init_fail_event_name(fail_name, sizeof(fail_name) / sizeof(fail_name[0]), pid);
 
-	if(pxc_inject_dll(process, dll_path, err, errlen) != 0) {
-		if(ready)
-			CloseHandle(ready);
+	ready = CreateEventW(NULL, TRUE, FALSE, ready_name);
+	fail = CreateEventW(NULL, TRUE, FALSE, fail_name);
+	if(!ready || !fail) {
+		snprintf(err, errlen, "cannot create the init events: %lu",
+		         (unsigned long)GetLastError());
+		if(ready) CloseHandle(ready);
+		if(fail) CloseHandle(fail);
 		return -1;
 	}
 
-	if(ready) {
-		WaitForSingleObject(ready, 15000);
+	if(pxc_inject_dll(process, dll_path, err, errlen) != 0) {
 		CloseHandle(ready);
+		CloseHandle(fail);
+		return -1;
 	}
-	return 0;
+
+	events[0] = ready;
+	events[1] = fail;
+	wait = WaitForMultipleObjects(2, events, FALSE, 15000);
+	CloseHandle(ready);
+	CloseHandle(fail);
+
+	if(wait == WAIT_OBJECT_0)
+		return 0;
+	if(wait == WAIT_OBJECT_0 + 1)
+		snprintf(err, errlen, "the hook DLL reported an initialisation failure");
+	else
+		snprintf(err, errlen, "the hook DLL did not initialise in time");
+	return -1;
 }

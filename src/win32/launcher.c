@@ -207,6 +207,18 @@ int main(void) {
 	for(int n = i; n < argc; n++)
 		append_arg(cmdline, 32768, argv[n]);
 
+	/* Make the rendezvous event names unpredictable. */
+	{
+		char token[80];
+		LARGE_INTEGER counter;
+		QueryPerformanceCounter(&counter);
+		snprintf(token, sizeof(token), "%08lx%08lx%08lx",
+		         (unsigned long)GetTickCount(),
+		         (unsigned long)counter.LowPart,
+		         (unsigned long)GetCurrentProcessId());
+		_putenv_s(PXC_INIT_TOKEN_ENV, token);
+	}
+
 	memset(&si, 0, sizeof(si));
 	si.cb = sizeof(si);
 	memset(&pi, 0, sizeof(pi));

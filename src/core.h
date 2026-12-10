@@ -27,7 +27,7 @@
 typedef enum {
 	SUCCESS=0,
 	MEMORY_FAIL,        // malloc failed
-	SOCKET_ERROR,  // look errno for more
+	PXC_ERR_SOCKET,  // look at pxc_sock_errno(); named to avoid Winsock's SOCKET_ERROR macro
 	CHAIN_DOWN,    // no proxy in chain responds to tcp
 	CHAIN_EMPTY,   //  if proxy_count = 0
 	BLOCKED  //  target's port blocked on last proxy in the chain

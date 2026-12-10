@@ -41,9 +41,6 @@ typedef ADDRESS_FAMILY sa_family_t;
 /* mingw-w64 does not provide in_addr_t; the Windows API uses u_long. */
 typedef unsigned int in_addr_t;
 
-/* winsock2.h defines SOCKET_ERROR as (-1); core.h uses it as an enum value. */
-#undef SOCKET_ERROR
-
 #define PXC_INVALID_SOCKET INVALID_SOCKET
 #define pxc_sock_valid(s) ((s) != INVALID_SOCKET)
 

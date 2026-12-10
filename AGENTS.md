@@ -47,6 +47,9 @@ launcher.
   `GetAddrInfoW`/`getaddrinfo` hooks). Child processes are re-injected through
   a `CreateProcessW` hook. UDP hooks are POSIX `libproxychains.c` and Win32
   `udp_hooks.c`, both using helpers from `core.c`.
+- On Windows the chain runs on the application's socket, so
+  `dynamic_chain`/`round_robin_chain` abort on a failed step instead of
+  retrying; prefer `strict_chain` for unreliable proxies.
 - Sanitizer builds intentionally do not instrument the injected hook DLL.
 
 ## Tests

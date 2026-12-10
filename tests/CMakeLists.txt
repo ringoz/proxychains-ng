@@ -132,6 +132,15 @@ if(WIN32)
                 --timeout 40)
       set_tests_properties(win32_udp_${mode} PROPERTIES TIMEOUT 120)
     endforeach()
+
+    add_test(NAME win32_udp_fail
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/win32/udp_fail_test.py"
+              --launcher "$<TARGET_FILE:proxychains4>"
+              --client "$<TARGET_FILE:pxc_udp_client>"
+              --emulator "${PXC_TEST_EMULATOR}"
+              --timeout 30)
+    set_tests_properties(win32_udp_fail PROPERTIES TIMEOUT 90)
   endif()
 
 else()

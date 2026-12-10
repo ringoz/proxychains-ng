@@ -125,9 +125,11 @@ ProxyChains-NG ver 4.17 README
   `proxy_dns`, and child processes are re-injected through a
   CreateProcessW hook.  Limitations: overlapped WSASend/WSARecv and
   GetAddrInfoExW are not hooked yet, and a child of the opposite
-  architecture is left unhooked (a warning is logged).  ARM64 builds
-  currently contain the portable chain engine and its tests only;
-  MinHook supports x86/x64.
+  architecture is left unhooked (a warning is logged).  On Windows,
+  dynamic_chain and round_robin_chain abort if a chain step fails (the
+  application's socket cannot be re-pointed at a fresh chain); prefer
+  strict_chain for flaky proxies.  ARM64 builds currently contain the
+  portable chain engine and its tests only; MinHook supports x86/x64.
 
   if you dont install, you can use proxychains from the build directory
   like this: ./build/proxychains4 -f src/proxychains.conf telnet google.com 80

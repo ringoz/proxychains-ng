@@ -13,7 +13,13 @@ int pxc_inject_dll(HANDLE process, const wchar_t *dll_path, char *err, size_t er
 int pxc_inject_and_wait(HANDLE process, DWORD pid, const wchar_t *dll_path,
                         char *err, size_t errlen);
 
-/* Name of the per-process ready event used to synchronise with the hook DLL. */
+/* Random token inherited by the target; makes the rendezvous event names
+ * unpredictable.  Set by the launcher before CreateProcessW. */
+#define PXC_INIT_TOKEN_ENV "PXC_INIT_TOKEN"
+
+/* Names of the per-process ready/failure events used to synchronise with the
+ * hook DLL. */
 void pxc_init_event_name(wchar_t *buf, size_t cap, DWORD pid);
+void pxc_init_fail_event_name(wchar_t *buf, size_t cap, DWORD pid);
 
 #endif /* PXC_INJECT_H */

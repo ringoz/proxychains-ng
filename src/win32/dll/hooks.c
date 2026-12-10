@@ -36,6 +36,7 @@ typedef BOOL (WINAPI *createprocessw_t)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES,
 
 static HANDLE g_init_done;
 static HANDLE g_launcher_event;
+static HANDLE g_fail_event;
 static DWORD g_tls_index = TLS_OUT_OF_INDEXES;
 static CRITICAL_SECTION g_chain_lock;
 static volatile LONG g_active;
@@ -96,7 +97,7 @@ static int pxc_decide(SOCKET s, const struct sockaddr *addr, int len,
 	if(getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&socktype, &optlen) != 0)
 		return 0;
 	if(socktype != SOCK_STREAM)
-		return 0; /* UDP is not hooked in this milestone. */
+		return 0; /* SOCK_DGRAM is dispatched before this point. */
 
 	v6 = fam == AF_INET6;
 	p4 = &((struct sockaddr_in *)addr)->sin_addr;
@@ -280,56 +281,88 @@ int pxc_install_hook(HMODULE module, const char *name, void *detour, void **orig
 
 static DWORD WINAPI init_thread(LPVOID unused) {
 	WSADATA wsa;
+	char *quiet;
+	HMODULE ws2;
+	HMODULE k32;
+	int ok = 0;
+
 	(void)unused;
 
-	if(WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
-		char *quiet;
-		HMODULE ws2;
-
-		core_initialize();
-		get_chain_data(proxychains_pd, &proxychains_proxy_count, &proxychains_ct);
-
-		quiet = getenv(PROXYCHAINS_QUIET_MODE_ENV_VAR);
-		if(quiet && *quiet == '1')
-			proxychains_quiet_mode = 1;
-
-		if(proxychains_unset_proxy_env && clear_proxy_env())
-			proxychains_write_log(LOG_PREFIX "proxy environment variables cleared\n");
-
-		proxychains_write_log(LOG_PREFIX "DLL init: proxychains-ng %s\n",
-		                      proxychains_get_version());
-
-		if(MH_Initialize() == MH_OK) {
-			ws2 = GetModuleHandleW(L"ws2_32.dll");
-			if(ws2) {
-				if(pxc_install_hook(ws2, "connect", (void *)hook_connect,
-				                (void **)&g_true_connect) != 0)
-					proxychains_write_log(LOG_PREFIX "could not hook connect()\n");
-				pxc_install_hook(ws2, "WSAConnect", (void *)hook_wsa_connect,
-				             (void **)&g_true_wsa_connect);
-				pxc_dns_install_hooks(ws2);
-				pxc_udp_install_hooks(ws2);
-			}
-			{
-				HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-				if(k32)
-					pxc_install_hook(k32, "CreateProcessW",
-					                 (void *)hook_createprocessw,
-					                 (void **)&g_true_createprocessw);
-			}
-			true_connect = wrap_true_connect;
-			MH_EnableHook(MH_ALL_HOOKS);
-			InterlockedExchange(&g_active, 1);
-		} else {
-			proxychains_write_log(LOG_PREFIX "MinHook initialisation failed\n");
-		}
+	if(WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+		proxychains_write_log(LOG_PREFIX "WSAStartup failed\n");
+		goto done;
 	}
 
+	core_initialize();
+	get_chain_data(proxychains_pd, &proxychains_proxy_count, &proxychains_ct);
+
+	quiet = getenv(PROXYCHAINS_QUIET_MODE_ENV_VAR);
+	if(quiet && *quiet == '1')
+		proxychains_quiet_mode = 1;
+
+	if(proxychains_unset_proxy_env && clear_proxy_env())
+		proxychains_write_log(LOG_PREFIX "proxy environment variables cleared\n");
+
+	proxychains_write_log(LOG_PREFIX "DLL init: proxychains-ng %s\n",
+	                      proxychains_get_version());
+
+	if(MH_Initialize() != MH_OK) {
+		proxychains_write_log(LOG_PREFIX "MinHook initialisation failed\n");
+		goto done;
+	}
+
+	ws2 = GetModuleHandleW(L"ws2_32.dll");
+	if(!ws2) {
+		proxychains_write_log(LOG_PREFIX "ws2_32.dll is not loaded\n");
+		goto done;
+	}
+	if(pxc_install_hook(ws2, "connect", (void *)hook_connect,
+	                    (void **)&g_true_connect) != 0) {
+		proxychains_write_log(LOG_PREFIX "could not hook connect(); aborting\n");
+		goto done;
+	}
+	pxc_install_hook(ws2, "WSAConnect", (void *)hook_wsa_connect,
+	                 (void **)&g_true_wsa_connect);
+	pxc_dns_install_hooks(ws2);
+	pxc_udp_install_hooks(ws2);
+
+	k32 = GetModuleHandleW(L"kernel32.dll");
+	if(k32)
+		pxc_install_hook(k32, "CreateProcessW", (void *)hook_createprocessw,
+		                 (void **)&g_true_createprocessw);
+	else
+		proxychains_write_log(LOG_PREFIX "could not hook CreateProcessW\n");
+
+	true_connect = wrap_true_connect;
+	if(MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+		proxychains_write_log(LOG_PREFIX "could not enable the hooks; aborting\n");
+		goto done;
+	}
+	InterlockedExchange(&g_active, 1);
+	ok = 1;
+
+done:
 	SetEvent(g_init_done);
-	if(g_launcher_event) {
-		SetEvent(g_launcher_event);
-		CloseHandle(g_launcher_event);
-		g_launcher_event = NULL;
+	if(ok) {
+		if(g_launcher_event) {
+			SetEvent(g_launcher_event);
+			CloseHandle(g_launcher_event);
+			g_launcher_event = NULL;
+		}
+		if(g_fail_event) {
+			CloseHandle(g_fail_event);
+			g_fail_event = NULL;
+		}
+	} else {
+		if(g_fail_event) {
+			SetEvent(g_fail_event);
+			CloseHandle(g_fail_event);
+			g_fail_event = NULL;
+		}
+		if(g_launcher_event) {
+			CloseHandle(g_launcher_event);
+			g_launcher_event = NULL;
+		}
 	}
 	return 0;
 }
@@ -345,6 +378,8 @@ void pxc_hook_start(HMODULE module) {
 
 	pxc_init_event_name(name, sizeof(name) / sizeof(name[0]), GetCurrentProcessId());
 	g_launcher_event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+	pxc_init_fail_event_name(name, sizeof(name) / sizeof(name[0]), GetCurrentProcessId());
+	g_fail_event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
 
 	thread = CreateThread(NULL, 0, init_thread, NULL, 0, NULL);
 	if(thread)

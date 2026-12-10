@@ -425,7 +425,7 @@ static int tunnel_to(pxc_socket_t sock, ip_type ip, unsigned short port, proxy_t
 	}
 
 	err:
-	return SOCKET_ERROR;
+	return PXC_ERR_SOCKET;
 }
 
 
@@ -557,7 +557,7 @@ either of them. */
 	return SUCCESS;
 	
 	err:
-	return SOCKET_ERROR;
+	return PXC_ERR_SOCKET;
 }
 
 /* Fills buf with the SOCKS5 udp request header for the target dst_addr:dst_port*/
@@ -1060,7 +1060,7 @@ static int start_chain(pxc_socket_t *fd, proxy_data * pd, char *begin_mark, int 
 		true_close(*fd);
 		*fd = PXC_INVALID_SOCKET;
 	}
-	return SOCKET_ERROR;
+	return PXC_ERR_SOCKET;
 }
 
 static proxy_data *select_proxy(select_type how, proxy_data * pd, unsigned int proxy_count, unsigned int *offset) {
@@ -1134,7 +1134,7 @@ static int chain_step(pxc_socket_t *ns, proxy_data * pfrom, proxy_data * pto, in
 		if(!inet_ntop(v6?AF_INET6:AF_INET,pto->ip.addr.v6,ip_buf,sizeof ip_buf)) {
 			pto->ps = DOWN_STATE;
 			errmsg = "<--ip conversion error!\n";
-			retcode = SOCKET_ERROR;
+			retcode = PXC_ERR_SOCKET;
 			goto err;
 		}
 		hostname = ip_buf;
@@ -1150,7 +1150,7 @@ static int chain_step(pxc_socket_t *ns, proxy_data * pfrom, proxy_data * pto, in
 			pto->ps = BLOCKED_STATE;
 			errmsg = "<--denied\n";
 			goto err;
-		case SOCKET_ERROR:
+		case PXC_ERR_SOCKET:
 			pto->ps = DOWN_STATE;
 			errmsg = "<--socket error or timeout!\n";
 			goto err;
@@ -1184,6 +1184,9 @@ static int connect_proxy_chain_impl(pxc_socket_t sock, ip_type target_ip,
 	again:
 	rc = -1;
 	DUMP_PROXY_CHAIN(pd, proxy_count);
+	/* With reuse (Win32) the chain runs on the application's socket, so a
+	 * failed step cannot be retried on a fresh socket; DYNAMIC/ROUND_ROBIN
+	 * abort instead of jumping back to "again". */
 
 	switch (ct) {
 		case DYNAMIC_TYPE:

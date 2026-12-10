@@ -111,10 +111,12 @@ int main(int argc, char **argv) {
 	struct sockaddr_in target;
 	socklen_t targetlen;
 	const char *mode;
+	char payload[PAYLOAD_MAX];
+	int len;
 	int i;
 
 	if(argc != 4) {
-		fprintf(stderr, "usage: %s sendto|wsa|connected|reopen host port\n", argv[0]);
+		fprintf(stderr, "usage: %s sendto|wsa|connected|reopen|fail host port\n", argv[0]);
 		return 2;
 	}
 	mode = argv[1];
@@ -148,6 +150,18 @@ int main(int argc, char **argv) {
 			if(roundtrip_wsa(s, &target, i) != 0)
 				return 1;
 		}
+	} else if(!strcmp(mode, "fail")) {
+		len = snprintf(payload, sizeof(payload), "proxychains-fail");
+		if(sendto(s, payload, len, 0, (const struct sockaddr *)&target,
+		          targetlen) == SOCKET_ERROR) {
+			printf("UDP send correctly failed\n");
+			closesocket(s);
+			WSACleanup();
+			return 0;
+		}
+		fprintf(stderr, "sendto unexpectedly succeeded\n");
+		closesocket(s);
+		return 1;
 	} else if(!strcmp(mode, "reopen")) {
 		if(roundtrip_sendto(s, &target, 0) != 0)
 			return 1;
