@@ -16,6 +16,7 @@
 #include "hook_util.h"
 #include "dns_hooks.h"
 #include "udp_hooks.h"
+#include "../inject.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -28,6 +29,10 @@ const char *proxychains_get_version(void);
 typedef int (WSAAPI *wsa_connect_t)(SOCKET, const struct sockaddr *, int,
                                      LPWSABUF, LPWSABUF, LPQOS, LPQOS);
 typedef int (WSAAPI *connect_wsa_t)(SOCKET, const struct sockaddr *, int);
+typedef BOOL (WINAPI *createprocessw_t)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES,
+                                        LPSECURITY_ATTRIBUTES, BOOL, DWORD,
+                                        LPVOID, LPCWSTR, LPSTARTUPINFOW,
+                                        LPPROCESS_INFORMATION);
 
 static HANDLE g_init_done;
 static HANDLE g_launcher_event;
@@ -35,8 +40,10 @@ static DWORD g_tls_index = TLS_OUT_OF_INDEXES;
 static CRITICAL_SECTION g_chain_lock;
 static volatile LONG g_active;
 
+static HMODULE g_self;
 static connect_wsa_t g_true_connect;
 static wsa_connect_t g_true_wsa_connect;
+static createprocessw_t g_true_createprocessw;
 
 static void init_event_name(wchar_t *buf, size_t cap, DWORD pid) {
 	_snwprintf(buf, cap, L"Local\\pxc-init-%lu", (unsigned long)pid);
@@ -216,6 +223,60 @@ static int WSAAPI hook_connect(SOCKET s, const struct sockaddr *addr, int len) {
 	return pxc_handle_connect(s, addr, len, 0);
 }
 
+static BOOL WINAPI hook_createprocessw(LPCWSTR app, LPWSTR cmd,
+                                       LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
+                                       BOOL inherit, DWORD flags, LPVOID env,
+                                       LPCWSTR dir, LPSTARTUPINFOW si,
+                                       LPPROCESS_INFORMATION pi) {
+	BOOL already_suspended = (flags & CREATE_SUSPENDED) != 0;
+	BOOL self_wow = FALSE, child_wow = FALSE;
+	wchar_t dll[32768];
+	wchar_t event_name[64];
+	HANDLE ready = NULL;
+	char error[256];
+
+	if(!pxc_hooks_active() || pxc_tls_bypass() || !pi || !g_self)
+		return g_true_createprocessw(app, cmd, pa, ta, inherit, flags, env, dir, si, pi);
+
+	if(!g_true_createprocessw(app, cmd, pa, ta, inherit,
+	                          flags | CREATE_SUSPENDED, env, dir, si, pi))
+		return FALSE;
+
+	if(IsWow64Process(GetCurrentProcess(), &self_wow) &&
+	   IsWow64Process(pi->hProcess, &child_wow) && self_wow != child_wow) {
+		proxychains_write_log(LOG_PREFIX "not injecting a child of the other architecture\n");
+		if(!already_suspended)
+			ResumeThread(pi->hThread);
+		return TRUE;
+	}
+
+	if(GetModuleFileNameW(g_self, dll, sizeof(dll) / sizeof(dll[0])) == 0) {
+		if(!already_suspended)
+			ResumeThread(pi->hThread);
+		return TRUE;
+	}
+
+	init_event_name(event_name, sizeof(event_name) / sizeof(event_name[0]),
+	                pi->dwProcessId);
+	ready = CreateEventW(NULL, TRUE, FALSE, event_name);
+
+	if(pxc_inject_dll(pi->hProcess, dll, error, sizeof(error)) != 0) {
+		proxychains_write_log(LOG_PREFIX "child injection failed: %s\n", error);
+		TerminateProcess(pi->hProcess, 1);
+		if(ready)
+			CloseHandle(ready);
+		return FALSE;
+	}
+
+	if(ready) {
+		WaitForSingleObject(ready, 15000);
+		CloseHandle(ready);
+	}
+	if(!already_suspended)
+		ResumeThread(pi->hThread);
+	return TRUE;
+}
+
 static int WSAAPI hook_wsa_connect(SOCKET s, const struct sockaddr *addr, int len,
                                    LPWSABUF caller_data, LPWSABUF callee_data,
                                    LPQOS sqos, LPQOS gqos) {
@@ -265,6 +326,13 @@ static DWORD WINAPI init_thread(LPVOID unused) {
 				pxc_dns_install_hooks(ws2);
 				pxc_udp_install_hooks(ws2);
 			}
+			{
+				HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+				if(k32)
+					pxc_install_hook(k32, "CreateProcessW",
+					                 (void *)hook_createprocessw,
+					                 (void **)&g_true_createprocessw);
+			}
 			true_connect = wrap_true_connect;
 			MH_EnableHook(MH_ALL_HOOKS);
 			InterlockedExchange(&g_active, 1);
@@ -286,7 +354,7 @@ void pxc_hook_start(HMODULE module) {
 	wchar_t name[64];
 	HANDLE thread;
 
-	(void)module;
+	g_self = module;
 	InitializeCriticalSection(&g_chain_lock);
 	g_init_done = CreateEventW(NULL, TRUE, FALSE, NULL);
 	g_tls_index = TlsAlloc();

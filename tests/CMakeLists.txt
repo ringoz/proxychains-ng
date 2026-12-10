@@ -52,6 +52,10 @@ if(WIN32)
     target_link_libraries(pxc_udp_client PRIVATE ws2_32)
     target_compile_options(pxc_udp_client PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
+    add_executable(pxc_spawn_client win32/spawn_client.c)
+    target_link_libraries(pxc_spawn_client PRIVATE shell32)
+    target_compile_options(pxc_spawn_client PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
     add_test(NAME win32_inject_test
       COMMAND "${Python3_EXECUTABLE}"
               "${CMAKE_CURRENT_SOURCE_DIR}/win32/inject_test.py"
@@ -94,6 +98,17 @@ if(WIN32)
               --mode ansi
               --timeout 40)
     set_tests_properties(win32_dns_ansi PROPERTIES TIMEOUT 120)
+
+    add_test(NAME win32_child_inject
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/win32/child_test.py"
+              --launcher "$<TARGET_FILE:proxychains4>"
+              --spawner "$<TARGET_FILE:pxc_spawn_client>"
+              --client "$<TARGET_FILE:pxc_inject_client>"
+              --emulator "${PXC_TEST_EMULATOR}"
+              --harness "${PXC_HARNESS}"
+              --timeout 40)
+    set_tests_properties(win32_child_inject PROPERTIES TIMEOUT 120)
 
     foreach(mode sendto wsa connected reopen)
       add_test(NAME win32_udp_${mode}

@@ -105,11 +105,15 @@ ProxyChains-NG ver 4.17 README
   (%USERPROFILE%\.proxychains, %APPDATA%\Proxychains,
   %PROGRAMDATA%\Proxychains) tried as well.
 
-  Current Windows limitations: TCP only (the SOCKS5 UDP hook is not
-  wired up yet), no fake-IP remote DNS (proxy addresses in the chain
-  must be numeric; GetAddrInfoW hooking is next), and child processes
-  are not re-hooked yet.  ARM64 builds currently contain the portable
-  chain engine and its tests only; MinHook supports x86/x64.
+  Current Windows support: TCP and SOCKS5 UDP (sendto/WSASendTo,
+  recvfrom/WSARecvFrom and connected UDP sockets), fake-IP remote DNS
+  through GetAddrInfoW/getaddrinfo when the configuration enables
+  `proxy_dns`, and child processes are re-injected through a
+  CreateProcessW hook.  Limitations: overlapped WSASend/WSARecv and
+  GetAddrInfoExW are not hooked yet, and a child of the opposite
+  architecture is left unhooked (a warning is logged).  ARM64 builds
+  currently contain the portable chain engine and its tests only;
+  MinHook supports x86/x64.
 
   if you dont install, you can use proxychains from the build directory
   like this: ./build/proxychains4 -f src/proxychains.conf telnet google.com 80
