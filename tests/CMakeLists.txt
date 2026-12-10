@@ -1,0 +1,78 @@
+#
+# proxychains-ng test suite.
+#
+# POSIX: the small C clients are launched through the real proxychains4
+# wrapper; the Python driver owns the SOCKS5/HTTP/UDP harness and writes a
+# configuration file per scenario.
+#
+# Windows cross builds: link_test and chain_test run under the toolchain's
+# CMAKE_CROSSCOMPILING_EMULATOR (Wine).  chain_test uses the same Python
+# harness because Wine shares the host loopback.
+#
+
+set(PXC_HARNESS "${CMAKE_CURRENT_SOURCE_DIR}/harness/socks5.py")
+
+if(WIN32)
+
+  add_executable(pxc_link_test win32/link_test.c)
+  target_link_libraries(pxc_link_test PRIVATE pxc_core ws2_32)
+  target_compile_options(pxc_link_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+  add_executable(pxc_chain_test win32/chain_test.c)
+  target_link_libraries(pxc_chain_test PRIVATE pxc_core ws2_32)
+  target_compile_options(pxc_chain_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+  add_test(NAME win32_link_test COMMAND pxc_link_test)
+  set_tests_properties(win32_link_test PROPERTIES TIMEOUT 60)
+
+  set(PXC_TEST_EMULATOR "")
+  if(CMAKE_CROSSCOMPILING_EMULATOR)
+    string(JOIN " " PXC_TEST_EMULATOR ${CMAKE_CROSSCOMPILING_EMULATOR})
+  endif()
+
+  add_test(NAME win32_chain_test
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/win32/chain_test.py"
+            --binary "$<TARGET_FILE:pxc_chain_test>"
+            --emulator "${PXC_TEST_EMULATOR}"
+            --harness "${PXC_HARNESS}"
+            --timeout 30)
+  set_tests_properties(win32_chain_test PROPERTIES TIMEOUT 90)
+
+else()
+
+  add_executable(pxc_tcp_client posix/tcp_client.c)
+  target_compile_options(pxc_tcp_client PRIVATE -Wall)
+
+  add_executable(pxc_udp_client posix/udp_client.c)
+  target_compile_options(pxc_udp_client PRIVATE -Wall)
+
+  set(PXC_POSIX_SCENARIOS
+    tcp_basic
+    tcp_two_hop
+    localnet_bypass
+    dnat
+    strict_dead
+    dynamic_dead
+    malformed_config
+    udp_basic
+    udp_two_hop
+    udp_reopen
+    udp_filter_bypass
+    udp_filter_proxy
+    udp_non_socks5)
+
+  foreach(scenario IN LISTS PXC_POSIX_SCENARIOS)
+    add_test(NAME posix_${scenario}
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/posix/run_proxychains.py"
+              --scenario "${scenario}"
+              --proxychains "$<TARGET_FILE:proxychains4>"
+              --tcp-client "$<TARGET_FILE:pxc_tcp_client>"
+              --udp-client "$<TARGET_FILE:pxc_udp_client>"
+              --harness "${PXC_HARNESS}"
+              --timeout 20)
+    set_tests_properties(posix_${scenario} PROPERTIES TIMEOUT 90)
+  endforeach()
+
+endif()

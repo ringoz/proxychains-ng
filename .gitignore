@@ -14,7 +14,16 @@ proxychains4-daemon
 *.patch
 version.h
 
-# Autoconf stuff 
+# Autoconf stuff
 libtool
-config.*
+/config.mak
+/config.status
+/config.log
 stamp-h
+
+# CMake build trees
+/build*/
+
+# Python test helpers
+__pycache__/
+*.pyc

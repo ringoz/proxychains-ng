@@ -39,16 +39,62 @@ ProxyChains-NG ver 4.17 README
   RESPONSIBILITY FOR ANY ABUSE OR MISUSE OF THIS SOFTWARE AND
   THE RESULTING CONSEQUENCES.
 
-*** Installation ***
+*** Building and installing ***
 
-  # needs a working C compiler, preferably gcc
-  ./configure --prefix=/usr --sysconfdir=/etc
-  make
-  [optional] sudo make install
-  [optional] sudo make install-config (installs proxychains.conf)
+  Requirements: a C compiler, CMake >= 3.16, and libuv (headers and
+  library; pkg-config is used when available).  A recent Python 3 is
+  needed to run the automated tests.
+
+  # Out-of-tree build, no config.mak required:
+  cmake -S . -B build
+  cmake --build build
+
+  [optional] run the test suite:
+  ctest --test-dir build --output-on-failure
+
+  [optional] sudo cmake --install build
+
+  Install locations follow the standard GNUInstallDirs variables, so
+  a system-wide install looks like:
+
+  cmake -S . -B build \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_INSTALL_SYSCONFDIR=/etc
+  cmake --build build
+  sudo cmake --install build
+
+  This installs proxychains4 and proxychains4-daemon into bindir,
+  libproxychains4 into libdir, proxychains.conf into sysconfdir and the
+  zsh completion into zshcompletiondir.
+
+  Useful options:
+
+  -DIGNORE_CVE=ON            disable the default SUPER_SECURE behaviour
+                             (allows preloading from the current directory)
+  -DPXC_SYSCONFDIR=/etc      compile-time config directory (SYSCONFDIR)
+  -DPXC_LIB_DIR=/usr/lib     compile-time library directory (LIB_DIR)
+  -DPXC_DLL_NAME=...         preload library file name (DLL_NAME)
+  -DPXC_HOOKMETHOD=auto|dlsym|dyld
+                             macOS hook method (auto uses dyld on macOS 12+)
+
+  macOS fat binaries are expressed with CMAKE_OSX_ARCHITECTURES, for
+  example -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64".  The old
+  --fat-binary/--fat-binary-m1/--fat-binary-m2 switches are available as
+  -DPXC_FAT_BINARY=ON, -DPXC_FAT_BINARY_M1=ON and -DPXC_FAT_BINARY_M2=ON;
+  they set CMAKE_OSX_ARCHITECTURES when it is not already specified.
+
+  Windows cross build (llvm-mingw, with tests executed under Wine):
+
+  export PATH=/opt/llvm-mingw/bin:$PATH
+  cmake -S . -B build-win64 -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-llvm-mingw-x86_64.cmake
+  cmake --build build-win64
+  ctest --test-dir build-win64 --output-on-failure
+
+  The i686 and aarch64 toolchains live next to the x86_64 one.
 
   if you dont install, you can use proxychains from the build directory
-  like this: ./proxychains4 -f src/proxychains.conf telnet google.com 80
+  like this: ./build/proxychains4 -f src/proxychains.conf telnet google.com 80
 
 Changelog:
 ----------
@@ -173,7 +219,7 @@ Version 4.0
   this speeds up any operation involving DNS, as the old script had to use TCP.
   additionally it allows to use .onion urls when used with TOR.
 - removed broken autoconf build system with a simple Makefile.
-  there's a ./configure script though for convenience.
+  (The build system is now CMake; this changelog entry is historical.)
   it also adds support for a config file passed via command line switches/
   environment variables.
 
