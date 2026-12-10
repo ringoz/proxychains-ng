@@ -18,8 +18,11 @@ from runner import Harness, run_command, write_config, failure  # noqa: E402
 
 
 def wine_path(path):
-    """Translate a POSIX absolute path into Wine's Z: drive."""
-    return "Z:" + os.path.abspath(path).replace("/", "\\")
+    """Native Windows path, or Wine's default Z: drive when cross-running."""
+    path = os.path.abspath(path)
+    if os.name == "nt":
+        return path
+    return "Z:" + path.replace("/", "\\")
 
 
 def main():

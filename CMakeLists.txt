@@ -331,7 +331,8 @@ if(WIN32)
     add_library(pxc_hook SHARED
       src/win32/dll/dllmain.c
       src/win32/dll/hooks.c
-      src/win32/dll/dns_hooks.c)
+      src/win32/dll/dns_hooks.c
+      src/win32/dll/udp_hooks.c)
     set_target_properties(pxc_hook PROPERTIES
       OUTPUT_NAME proxychains4_hook
       PREFIX "")

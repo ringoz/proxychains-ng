@@ -320,88 +320,11 @@ HOOKFUNC(void, uv_close, uv_handle_t* handle, uv_close_cb close_cb){
 
 }
 
-static int is_v4inv6(const struct in6_addr *a) {
-	return !memcmp(a->s6_addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
-}
-
 /* Fill the caller's sockaddr with the real UDP peer address taken from the
  * SOCKS5 header. If the datagram arrived on an AF_INET6 socket, keep the
  * IPv4-mapped IPv6 form so the caller does not see a family change. */
-static int fill_udp_src_addr(struct sockaddr *dst, socklen_t *dstlen,
-                             const struct sockaddr *orig, ip_type src_ip,
-                             unsigned short src_port) {
-	if (!dst || !dstlen) return 0;
-	int orig_v6 = orig && orig->sa_family == AF_INET6;
-	if (src_ip.is_v6 && !is_v4inv6((struct in6_addr *)src_ip.addr.v6)) {
-		if (*dstlen < (socklen_t)sizeof(struct sockaddr_in6)) return -1;
-		struct sockaddr_in6 *a = (struct sockaddr_in6 *)dst;
-		memset(a, 0, sizeof(*a));
-		a->sin6_family = AF_INET6;
-		a->sin6_port = src_port;
-		memcpy(a->sin6_addr.s6_addr, src_ip.addr.v6, 16);
-		*dstlen = sizeof(*a);
-		return 0;
-	}
-	unsigned char v4[4];
-	if (src_ip.is_v6) memcpy(v4, src_ip.addr.v6 + 12, 4);
-	else memcpy(v4, src_ip.addr.v4.octet, 4);
-	if (orig_v6) {
-		if (*dstlen < (socklen_t)sizeof(struct sockaddr_in6)) return -1;
-		struct sockaddr_in6 *a = (struct sockaddr_in6 *)dst;
-		memset(a, 0, sizeof(*a));
-		a->sin6_family = AF_INET6;
-		a->sin6_port = src_port;
-		a->sin6_addr.s6_addr[10] = 0xff;
-		a->sin6_addr.s6_addr[11] = 0xff;
-		memcpy(&a->sin6_addr.s6_addr[12], v4, 4);
-		*dstlen = sizeof(*a);
-		return 0;
-	}
-	if (*dstlen < (socklen_t)sizeof(struct sockaddr_in)) return -1;
-	struct sockaddr_in *a4 = (struct sockaddr_in *)dst;
-	memset(a4, 0, sizeof(*a4));
-	a4->sin_family = AF_INET;
-	a4->sin_port = src_port;
-	memcpy(&a4->sin_addr, v4, 4);
-	*dstlen = sizeof(*a4);
-	return 0;
-}
-
 /* Return the relay chain for a socket, opening one if needed.
  * Must be called with relay_chains_mutex held. */
-static udp_relay_chain *relay_chain_get_or_open(int sockfd) {
-	udp_relay_chain *chain = get_relay_chain(relay_chains, sockfd);
-	if(chain)
-		return chain;
-	PDEBUG("opening new chain of relays for %d\n", sockfd);
-	chain = open_relay_chain(proxychains_pd, proxychains_proxy_count,
-	                         proxychains_ct, proxychains_max_chain, sockfd);
-	if(!chain)
-		return NULL;
-	add_relay_chain(&relay_chains, chain);
-	DUMP_RELAY_CHAINS_LIST(relay_chains);
-	return chain;
-}
-
-/* Copy the first relay's bound address into ss.  Must be called with
- * relay_chains_mutex held.  Returns the address length. */
-static socklen_t relay_head_addr(const udp_relay_chain *chain,
-                                 struct sockaddr_storage *ss) {
-	memset(ss, 0, sizeof(*ss));
-	if(chain->head->bnd_addr.is_v6) {
-		struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)ss;
-		a6->sin6_family = AF_INET6;
-		a6->sin6_port = chain->head->bnd_port;
-		memcpy(a6->sin6_addr.s6_addr, chain->head->bnd_addr.addr.v6, 16);
-		return sizeof(*a6);
-	}
-	struct sockaddr_in *a4 = (struct sockaddr_in *)ss;
-	a4->sin_family = AF_INET;
-	a4->sin_port = chain->head->bnd_port;
-	a4->sin_addr.s_addr = (in_addr_t)chain->head->bnd_addr.addr.v4.as_int;
-	return sizeof(*a4);
-}
-
 static void intsort(int *a, int n) {
 	int i, j, s;
 	for(i=0; i<n; ++i)
@@ -567,7 +490,7 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
 			return true_connect(sock, addr, len);
 
 		MUTEX_LOCK(&relay_chains_mutex);
-		udp_relay_chain *relay_chain = relay_chain_get_or_open(sock);
+		udp_relay_chain *relay_chain = relay_chain_get_or_open(&relay_chains, sock);
 		if(relay_chain == NULL) {
 			PDEBUG("could not open a chain of relay\n");
 			errno = ECONNREFUSED;
@@ -594,7 +517,7 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
 	port = !v6 ? ntohs(((struct sockaddr_in *) addr)->sin_port)
 	           : ntohs(((struct sockaddr_in6 *) addr)->sin6_port);
 	struct in_addr v4inv6;
-	if(v6 && is_v4inv6(p_addr_in6)) {
+	if(v6 && pxc_is_v4inv6(p_addr_in6)) {
 		memcpy(&v4inv6.s_addr, &p_addr_in6->s6_addr[12], 4);
 		v6 = dest_ip.is_v6 = 0;
 		p_addr_in = &v4inv6;
@@ -728,7 +651,7 @@ HOOKFUNC(int, getnameinfo, const struct sockaddr *sa, socklen_t salen,
 			                    : (void*)&((struct sockaddr_in*)sa)->sin_addr;
 			unsigned scopeid = 0;
 			if(v6) {
-				if(is_v4inv6(&((struct sockaddr_in6*)sa)->sin6_addr)) {
+				if(pxc_is_v4inv6(&((struct sockaddr_in6*)sa)->sin6_addr)) {
 					memcpy(v4inv6buf, &((struct sockaddr_in6*)sa)->sin6_addr.s6_addr[12], 4);
 					ip = v4inv6buf;
 					v6 = 0;
@@ -791,73 +714,6 @@ HOOKFUNC(struct hostent*, gethostbyaddr, const void *addr, socklen_t len, int ty
  * Returns 1 if the datagram must be sent directly (localnet or not proxied),
  * 0 if it should be relayed through SOCKS, or -1 on error.
  * On success dest_ip and port (host byte order) describe the SOCKS target. */
-static int udp_send_prepare(const struct sockaddr *dest, ip_type *dest_ip, unsigned short *port_out) {
-	int v6 = dest->sa_family == AF_INET6;
-	const struct in_addr *p_addr_in = &((const struct sockaddr_in *)dest)->sin_addr;
-	const struct in6_addr *p_addr_in6 = &((const struct sockaddr_in6 *)dest)->sin6_addr;
-	struct in_addr v4inv6;
-	dnat_arg *dnat = NULL;
-	unsigned short port;
-	size_t i;
-
-	port = v6 ? ntohs(((const struct sockaddr_in6 *)dest)->sin6_port)
-	          : ntohs(((const struct sockaddr_in *)dest)->sin_port);
-	if(v6 && is_v4inv6(p_addr_in6)) {
-		memcpy(&v4inv6.s_addr, &p_addr_in6->s6_addr[12], 4);
-		v6 = 0;
-		p_addr_in = &v4inv6;
-	}
-	if(!v6 && !memcmp(p_addr_in, "\0\0\0\0", 4)) {
-		errno = ECONNREFUSED;
-		return -1;
-	}
-	if(!udp_port_is_proxied(port))
-		return 1;
-
-	int remote_dns_connect = !v6 && (ntohl(p_addr_in->s_addr) >> 24 == remote_dns_subnet);
-
-	/* more specific DNAT rules first */
-	if(!v6 && !remote_dns_connect) {
-		for(i = 0; i < num_dnats && !dnat; i++)
-			if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-				if(dnats[i].orig_port && dnats[i].orig_port == port)
-					dnat = &dnats[i];
-		for(i = 0; i < num_dnats && !dnat; i++)
-			if(dnats[i].orig_dst.s_addr == p_addr_in->s_addr)
-				if(!dnats[i].orig_port)
-					dnat = &dnats[i];
-	}
-	if(dnat) {
-		p_addr_in = &dnat->new_dst;
-		if(dnat->new_port)
-			port = dnat->new_port;
-	}
-
-	for(i = 0; i < num_localnet_addr && !remote_dns_connect; i++) {
-		if(localnet_addr[i].port && localnet_addr[i].port != port)
-			continue;
-		if(localnet_addr[i].family != (v6 ? AF_INET6 : AF_INET))
-			continue;
-		if(v6) {
-			size_t prefix_bytes = localnet_addr[i].in6_prefix / CHAR_BIT;
-			size_t prefix_bits = localnet_addr[i].in6_prefix % CHAR_BIT;
-			if(prefix_bytes && memcmp(p_addr_in6->s6_addr, localnet_addr[i].in6_addr.s6_addr, prefix_bytes) != 0)
-				continue;
-			if(prefix_bits && (p_addr_in6->s6_addr[prefix_bytes] ^ localnet_addr[i].in6_addr.s6_addr[prefix_bytes]) >> (CHAR_BIT - prefix_bits))
-				continue;
-		} else {
-			if((p_addr_in->s_addr ^ localnet_addr[i].in_addr.s_addr) & localnet_addr[i].in_mask.s_addr)
-				continue;
-		}
-		return 1;
-	}
-
-	dest_ip->is_v6 = v6;
-	memcpy(dest_ip->addr.v6, v6 ? (const void*)p_addr_in6 : (const void*)p_addr_in, v6 ? 16 : 4);
-	*port_out = port;
-	return 0;
-}
-
 HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	       const struct sockaddr *dest_addr, socklen_t addrlen) {
 	INIT();
@@ -912,7 +768,7 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
 	DUMP_BUFFER(buf, len);
 
 	MUTEX_LOCK(&relay_chains_mutex);
-	udp_relay_chain *relay_chain = relay_chain_get_or_open(sockfd);
+	udp_relay_chain *relay_chain = relay_chain_get_or_open(&relay_chains, sockfd);
 	if(relay_chain == NULL) {
 		PDEBUG("could not open a chain of relay\n");
 		errno = ECONNREFUSED;
@@ -1025,7 +881,7 @@ HOOKFUNC(ssize_t, sendmsg, int sockfd, const struct msghdr *msg, int flags){
 	PDEBUG("client socket: %d\n", sockfd);
 
 	MUTEX_LOCK(&relay_chains_mutex);
-	udp_relay_chain *relay_chain = relay_chain_get_or_open(sockfd);
+	udp_relay_chain *relay_chain = relay_chain_get_or_open(&relay_chains, sockfd);
 	if(relay_chain == NULL) {
 		PDEBUG("could not open a chain of relay\n");
 		errno = ECONNREFUSED;
@@ -1161,7 +1017,7 @@ HOOKFUNC(int, sendmmsg, int sockfd, struct mmsghdr* msgvec, unsigned int vlen, i
 		return true_sendmmsg(sockfd, msgvec, vlen, flags);
 
 	MUTEX_LOCK(&relay_chains_mutex);
-	udp_relay_chain *relay_chain = relay_chain_get_or_open(sockfd);
+	udp_relay_chain *relay_chain = relay_chain_get_or_open(&relay_chains, sockfd);
 	if(relay_chain == NULL) {
 		PDEBUG("could not open a chain of relay\n");
 		errno = ECONNREFUSED;

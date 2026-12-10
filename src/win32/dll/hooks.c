@@ -15,6 +15,7 @@
 #include "MinHook.h"
 #include "hook_util.h"
 #include "dns_hooks.h"
+#include "udp_hooks.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -26,6 +27,7 @@ const char *proxychains_get_version(void);
 
 typedef int (WSAAPI *wsa_connect_t)(SOCKET, const struct sockaddr *, int,
                                      LPWSABUF, LPWSABUF, LPQOS, LPQOS);
+typedef int (WSAAPI *connect_wsa_t)(SOCKET, const struct sockaddr *, int);
 
 static HANDLE g_init_done;
 static HANDLE g_launcher_event;
@@ -33,7 +35,7 @@ static DWORD g_tls_index = TLS_OUT_OF_INDEXES;
 static CRITICAL_SECTION g_chain_lock;
 static volatile LONG g_active;
 
-static connect_t g_true_connect;
+static connect_wsa_t g_true_connect;
 static wsa_connect_t g_true_wsa_connect;
 
 static void init_event_name(wchar_t *buf, size_t cap, DWORD pid) {
@@ -45,8 +47,24 @@ static int is_v4inv6(const struct in6_addr *a) {
 	return !memcmp(a->s6_addr, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
 }
 
-static int pxc_tls_bypass(void) {
+static int wrap_true_connect(pxc_socket_t s, const struct sockaddr *addr,
+                             pxc_socklen_t len) {
+	if(!g_true_connect)
+		return connect(s, addr, (int)len);
+	return g_true_connect(s, addr, (int)len);
+}
+
+int pxc_hooks_active(void) {
+	return g_active != 0;
+}
+
+int pxc_tls_bypass(void) {
 	return g_tls_index != TLS_OUT_OF_INDEXES && TlsGetValue(g_tls_index) != NULL;
+}
+
+void pxc_tls_set(int on) {
+	if(g_tls_index != TLS_OUT_OF_INDEXES)
+		TlsSetValue(g_tls_index, on ? (void *)1 : NULL);
 }
 
 static void pxc_wait_ready(void) {
@@ -157,6 +175,18 @@ static int pxc_handle_connect(SOCKET s, const struct sockaddr *addr, int len, in
 	if(!g_active || pxc_tls_bypass())
 		return pxc_call_original(s, addr, len, is_wsa);
 
+	{
+		int type = 0;
+		int optlen = sizeof(type);
+		if(getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&type, &optlen) == 0 &&
+		   type == SOCK_DGRAM) {
+			int rc = pxc_udp_connect(s, addr, len);
+			if(rc == 1)
+				return pxc_call_original(s, addr, len, is_wsa);
+			return rc == 0 ? 0 : SOCKET_ERROR;
+		}
+	}
+
 	action = pxc_decide(s, addr, len, &ip, &port);
 	if(action == 0)
 		return pxc_call_original(s, addr, len, is_wsa);
@@ -165,16 +195,14 @@ static int pxc_handle_connect(SOCKET s, const struct sockaddr *addr, int len, in
 		return SOCKET_ERROR;
 	}
 
-	if(g_tls_index != TLS_OUT_OF_INDEXES)
-		TlsSetValue(g_tls_index, (void *)1);
+	pxc_tls_set(1);
 	EnterCriticalSection(&g_chain_lock);
 	rc = connect_proxy_chain_on_socket(s, ip, port, proxychains_pd,
 	                                   proxychains_proxy_count,
 	                                   proxychains_ct,
 	                                   proxychains_max_chain);
 	LeaveCriticalSection(&g_chain_lock);
-	if(g_tls_index != TLS_OUT_OF_INDEXES)
-		TlsSetValue(g_tls_index, NULL);
+	pxc_tls_set(0);
 
 	if(rc != 0) {
 		if(WSAGetLastError() == 0)
@@ -235,9 +263,9 @@ static DWORD WINAPI init_thread(LPVOID unused) {
 				pxc_install_hook(ws2, "WSAConnect", (void *)hook_wsa_connect,
 				             (void **)&g_true_wsa_connect);
 				pxc_dns_install_hooks(ws2);
+				pxc_udp_install_hooks(ws2);
 			}
-			if(g_true_connect)
-				true_connect = g_true_connect;
+			true_connect = wrap_true_connect;
 			MH_EnableHook(MH_ALL_HOOKS);
 			InterlockedExchange(&g_active, 1);
 		} else {

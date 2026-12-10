@@ -190,6 +190,16 @@ void core_unload(void);
 
 udp_relay_chain* get_relay_chain(udp_relay_chain_list chains_list, pxc_socket_t sockfd);
 void reap_relay_chains(udp_relay_chain_list* chains_list);
+int pxc_is_v4inv6(const struct in6_addr *a);
+int fill_udp_src_addr(struct sockaddr *dst, pxc_socklen_t *dstlen,
+                      const struct sockaddr *orig, ip_type src_ip,
+                      unsigned short src_port);
+int udp_send_prepare(const struct sockaddr *dest, ip_type *dest_ip,
+                     unsigned short *port_out);
+pxc_socklen_t relay_head_addr(const udp_relay_chain *chain,
+                              struct sockaddr_storage *ss);
+udp_relay_chain *relay_chain_get_or_open(udp_relay_chain_list *chains,
+                                         pxc_socket_t sockfd);
 void del_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* chain);
 void add_relay_chain(udp_relay_chain_list* chains_list, udp_relay_chain* new_chain);
 int free_relay_chain_contents(udp_relay_chain* chain);

@@ -17,7 +17,10 @@ HOSTNAME = "pxc-dns.invalid"
 
 
 def windows_path(path):
-    return "Z:" + os.path.abspath(path).replace("/", "\\")
+    path = os.path.abspath(path)
+    if os.name == "nt":
+        return path
+    return "Z:" + path.replace("/", "\\")
 
 
 def main():

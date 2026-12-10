@@ -15,8 +15,11 @@ from runner import Harness, run_command, write_config, failure  # noqa: E402
 
 
 def windows_path(path):
-    """Map a Linux path to Wine's default Z: drive."""
+    """Native Windows path, or Wine's default Z: drive when cross-running."""
     if not path:
+        return path
+    path = os.path.abspath(path)
+    if os.name == "nt":
         return path
     return "Z:" + path.replace("/", "\\")
 
