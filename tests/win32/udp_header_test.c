@@ -88,9 +88,46 @@ static int check_dom(void) {
 	return 0;
 }
 
+static int check_read(void) {
+	socks5_addr addr;
+	unsigned short port;
+	char frag;
+	unsigned char unknown_atyp[5] = {0, 0, 0, 2, 0};
+	unsigned char v6_16[16] = {0, 0, 0, 4, 0};
+	unsigned char v6_20[20] = {0, 0, 0, 4, 0};
+	unsigned char v4[10] = {0, 0, 0, 1, 192, 0, 2, 1, 0, 80};
+	unsigned char dom[11] = {0, 0, 0, 3, 4, 'a', 'b', 'c', 'd', 0, 80};
+
+	if(read_udp_header((char *)unknown_atyp, sizeof(unknown_atyp),
+	                   &addr, &port, &frag) != -1) {
+		fprintf(stderr, "unknown ATYP was accepted\n");
+		return 1;
+	}
+	if(read_udp_header((char *)v6_16, sizeof(v6_16), &addr, &port, &frag) != -1 ||
+	   read_udp_header((char *)v6_20, sizeof(v6_20), &addr, &port, &frag) != -1) {
+		fprintf(stderr, "truncated IPv6 header was accepted\n");
+		return 1;
+	}
+	if(read_udp_header((char *)v4, sizeof(v4), &addr, &port, &frag) != 10 ||
+	   addr.atyp != ATYP_V4 || port != htons(80)) {
+		fprintf(stderr, "valid IPv4 header rejected\n");
+		return 1;
+	}
+	if(read_udp_header((char *)dom, sizeof(dom), &addr, &port, &frag) != 11 ||
+	   addr.atyp != ATYP_DOM || addr.addr.dom.len != 4) {
+		fprintf(stderr, "valid domain header rejected\n");
+		return 1;
+	}
+	if(read_udp_header((char *)dom, 10, &addr, &port, &frag) != -1) {
+		fprintf(stderr, "truncated domain header was accepted\n");
+		return 1;
+	}
+	return 0;
+}
+
 int main(void) {
 	core_initialize();
-	if(check_v4() != 0 || check_dom() != 0)
+	if(check_v4() != 0 || check_dom() != 0 || check_read() != 0)
 		return 1;
 	printf("udp header bounds ok\n");
 	return 0;

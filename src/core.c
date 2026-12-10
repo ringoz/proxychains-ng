@@ -613,6 +613,8 @@ void cast_socks5addr_v4inv6_to_v4(socks5_addr* addr);
 int read_udp_header(char * buf, size_t buflen, socks5_addr* src_addr, unsigned short* src_port, char* frag) {
 
 	PFUNC();
+	if(!buf || !src_addr || !src_port || !frag)
+		return -1;
 	PDEBUG("buflen : %d\n", buflen);
 	if (buflen < 5){
 		PDEBUG("buffer too short to contain a UDP header\n");
@@ -642,7 +644,7 @@ int read_udp_header(char * buf, size_t buflen, socks5_addr* src_addr, unsigned s
 	case ATYP_V6:
 		PDEBUG("UDP header with ATYP_V4/6 addr type\n");
 		v6 = src_addr->atyp == ATYP_V6;
-		if(buflen < (4 + 2 + v6?16:4) ){
+		if(buflen < (size_t)(4 + 2 + (v6 ? 16 : 4))){
 			PDEBUG("buffer too short to read the UDP header\n");
 			return -1;			
 		}
@@ -651,9 +653,14 @@ int read_udp_header(char * buf, size_t buflen, socks5_addr* src_addr, unsigned s
 		cast_socks5addr_v4inv6_to_v4(src_addr);
 		break;
 	default:
-		break;
+		PDEBUG("unknown UDP address type\n");
+		return -1;
 	}
 
+	if(buflen < (size_t)buf_iter + 2) {
+		PDEBUG("buffer too short to read the UDP port\n");
+		return -1;
+	}
 	memcpy(src_port, buf+buf_iter, 2);
 	buf_iter += 2;
 
@@ -781,6 +788,8 @@ int decapsulate_check_udp_packet(void* in_buffer, size_t in_buffer_len, udp_rela
 	PFUNC();
 	// Go through the whole proxy chain, decapsulate each header and check that the addresses match
 
+	if(chain.head == NULL)
+		return -1;
 	udp_relay_node * tmp = chain.head;
 	int read = 0;
 	int rc = 0;
@@ -903,6 +912,9 @@ int unsocksify_single_udp_packet(void* in_buffer, size_t in_buffer_len, ip_type*
 int encapsulate_udp_packet(udp_relay_chain chain, socks5_addr dst_addr, unsigned short dst_port, void* buffer, size_t* buffer_len){
 	
 	PFUNC();
+
+	if(chain.head == NULL)
+		return -1;
 
 	size_t offset = 0;
 	udp_relay_node * tmp = chain.head;
