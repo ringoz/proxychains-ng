@@ -1372,6 +1372,10 @@ int connect_proxy_chain_on_socket(pxc_socket_t sock, ip_type target_ip,
  * the same on the first send/connect. */
 static int get_udp_associate_addr(pxc_socket_t app_sockfd, pxc_socket_t tcp_sockfd, ip_type *addr, unsigned short *port){
 	struct sockaddr_storage app, ctl;
+	struct sockaddr_in *app4 = (struct sockaddr_in*)&app;
+	struct sockaddr_in6 *app6 = (struct sockaddr_in6*)&app;
+	struct sockaddr_in *ctl4 = (struct sockaddr_in*)&ctl;
+	struct sockaddr_in6 *ctl6 = (struct sockaddr_in6*)&ctl;
 	socklen_t app_len = sizeof(app), ctl_len = sizeof(ctl);
 
 	if(getsockname(app_sockfd, (struct sockaddr*)&app, &app_len) != 0)
@@ -1379,10 +1383,11 @@ static int get_udp_associate_addr(pxc_socket_t app_sockfd, pxc_socket_t tcp_sock
 	if(app.ss_family != AF_INET && app.ss_family != AF_INET6)
 		return -1;
 
-	if((app.ss_family == AF_INET && ((struct sockaddr_in*)&app)->sin_port == 0) ||
-	   (app.ss_family == AF_INET6 && ((struct sockaddr_in6*)&app)->sin6_port == 0)){
+	/* Bind an unbound UDP socket first; the kernel would do it on first send. */
+	if((app.ss_family == AF_INET && app4->sin_port == 0) ||
+	   (app.ss_family == AF_INET6 && app6->sin6_port == 0)){
 		if(app.ss_family == AF_INET){
-			struct sockaddr_in any = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_ANY)};
+			struct sockaddr_in any = {.sin_family = AF_INET};
 			if(bind(app_sockfd, (struct sockaddr*)&any, sizeof(any)) != 0)
 				return -1;
 		}else{
@@ -1398,22 +1403,25 @@ static int get_udp_associate_addr(pxc_socket_t app_sockfd, pxc_socket_t tcp_sock
 	if(getsockname(tcp_sockfd, (struct sockaddr*)&ctl, &ctl_len) != 0)
 		return -1;
 
-	/* Use the TCP connection's family/IP: Wine often uses an IPv4-mapped
-	 * IPv6 UDP socket while the control connection to the proxy is IPv4. */
-	if(ctl.ss_family == AF_INET){
+	/* Prefer the UDP socket's own bound IPv4 address: a multi-homed app
+	 * (e.g. Steam) can send from a LAN address while the TCP control
+	 * connection to a loopback proxy comes from 127.0.0.1. Fall back to
+	 * the TCP connection's family/IP for wildcard sockets and for Wine's
+	 * IPv4-mapped IPv6 sockets. */
+	if(app.ss_family == AF_INET && app4->sin_addr.s_addr != 0){
 		addr->is_v6 = 0;
-		addr->addr.v4.as_int = ((struct sockaddr_in*)&ctl)->sin_addr.s_addr;
+		addr->addr.v4.as_int = app4->sin_addr.s_addr;
+	}else if(ctl.ss_family == AF_INET){
+		addr->is_v6 = 0;
+		addr->addr.v4.as_int = ctl4->sin_addr.s_addr;
 	}else if(ctl.ss_family == AF_INET6){
 		addr->is_v6 = 1;
-		memcpy(addr->addr.v6, &((struct sockaddr_in6*)&ctl)->sin6_addr, 16);
+		memcpy(addr->addr.v6, &ctl6->sin6_addr, 16);
 	}else{
 		return -1;
 	}
 
-	if(app.ss_family == AF_INET)
-		*port = ((struct sockaddr_in*)&app)->sin_port;
-	else
-		*port = ((struct sockaddr_in6*)&app)->sin6_port;
+	*port = app.ss_family == AF_INET ? app4->sin_port : app6->sin6_port;
 	return 0;
 }
 
@@ -1422,6 +1430,12 @@ static int same_ip(ip_type a, ip_type b){
 		return 0;
 	return a.is_v6 ? memcmp(a.addr.v6, b.addr.v6, 16) == 0
 	               : a.addr.v4.as_int == b.addr.v4.as_int;
+}
+
+static int is_loopback_ip(ip_type a){
+	static const unsigned char v6_loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+	return a.is_v6 ? memcmp(a.addr.v6, v6_loopback, 16) == 0
+	               : a.addr.v4.octet[0] == 127;
 }
 
 int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
@@ -1485,7 +1499,7 @@ int add_node_to_chain(proxy_data * pd, udp_relay_chain * chain){
 	 * address is not exposed to another host (NAT would also make it wrong). */
 	int have_client_addr = (chain->head->next == NULL) &&
 		(get_udp_associate_addr(chain->sockfd, new_node->tcp_sockfd, &client_addr, &client_port) == 0) &&
-		same_ip(client_addr, new_node->pd.ip);
+		(is_loopback_ip(new_node->pd.ip) || same_ip(client_addr, new_node->pd.ip));
 	if(!have_client_addr)
 		PDEBUG("could not determine UDP client address; using 0.0.0.0:0\n");
 
